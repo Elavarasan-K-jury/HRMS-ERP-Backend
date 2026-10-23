@@ -37,6 +37,10 @@ const PERMISSIONS = [
   { key: 'attendance.view',   name: 'View Attendance',   group: 'Attendance', description: 'View attendance records and reports' },
   { key: 'attendance.manage', name: 'Manage Attendance', group: 'Attendance', description: 'Mark attendance, approve regularisations' },
 
+  // Time Tracking Policy (Phase 1.1)
+  { key: 'time_tracking.view',   name: 'View Time Tracking Policies',   group: 'Attendance', description: 'View time tracking policies, assignments, and resolutions' },
+  { key: 'time_tracking.manage', name: 'Manage Time Tracking Policies', group: 'Attendance', description: 'Create, update, archive time tracking policies and manage assignments' },
+
   // Leave
   { key: 'leave.view',    name: 'View Leaves',    group: 'Leave', description: 'View leave requests and balances' },
   { key: 'leave.approve', name: 'Approve Leaves', group: 'Leave', description: 'Approve/reject leave requests' },

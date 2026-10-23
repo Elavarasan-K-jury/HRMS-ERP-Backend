@@ -6,7 +6,8 @@
     "exports": {
         ".": "./index.js",
         "./client": "./client.js",
-        "./client.js": "./client.js"
+        "./client.js": "./client.js",
+        "./shiftCoverage.js": "./shiftCoverage.js"
     },
     "prisma": {
         "seed": "node prisma/seed.js"

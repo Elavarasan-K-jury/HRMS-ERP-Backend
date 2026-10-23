@@ -1,11 +1,34 @@
 import { grpc, loadProto } from "@jury-hrms/proto";
 import { prisma } from "@jury-hrms/db/client.js";
+// Phase 4B-0: canonical date-aware shift-assignment resolution shared with
+// the shift-assignment service (covering(D) rule + deterministic ordering).
+import {
+  resolveCoveringAssignment,
+  workDateKey,
+} from "@jury-hrms/db/shiftCoverage.js";
 import { enqueueAttendanceReport } from "./attendanceReport.worker.js";
+// Phase 1 — Time Tracking Policy foundation (new attendance flow).
+import { timeTrackingPolicyImpl } from "./timeTrackingPolicy.js";
+// Phase 1 — TTP is the SINGLE source of truth for WEB punch eligibility
+// (sources / webClockIn / web_config IP allowlist). Replaces the legacy
+// enforceNetworkPolicy + enforceGeoFence calls on the CheckIn/CheckOut path.
+import { enforceWebPunchPolicy } from "./webPunchPolicy.js";
+// Phase 2 — forgotten clock-out safety net (idempotent auto-close of open
+// sessions past their permitted duration; opt-in scheduling in main()).
+import { sweepMissingPunches } from "./missingPunchSweeper.js";
+// Phase 2.1 — legacy AttendancePolicies decoupling: the engine no longer
+// queries AttendancePolicies anywhere (thresholds removed from
+// computeAttendanceStatus and the sweeper; classification derives from
+// Shift Master required hours). The AttendancePolicy/NetworkPolicy CRUD
+// handlers below remain as the Admin configuration API (external consumer,
+// migration plan reported) but are NOT consulted by any punch/recompute/
+// sweep decision.
 import dotenv from 'dotenv';
 dotenv.config();
 
 const PORT = Number(process.env.ATTENDANCE_SERVICE_PORT || 5062);
 const attendanceProto = loadProto("attendance");
+const timeTrackingPolicyProto = loadProto("time_tracking_policy");
 
 /* ===========================
    Helper: parse ISO date/time
@@ -32,176 +55,241 @@ function localDayKey(date) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-/* Haversine distance in meters */
-function distanceInMeters(lat1, lon1, lat2, lon2) {
-  const R = 6371000;
-  const toRad = (x) => (x * Math.PI) / 180;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) *
-    Math.cos(toRad(lat2)) *
-    Math.sin(dLon / 2) *
-    Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
+/* ============================================================================
+ * Phase 2 — Business date & timezone (single convention for attendance).
+ *
+ * A punch's BUSINESS DATE is the calendar date of the punch instant in the
+ * applicable organization/location timezone — never an implicit backend-host
+ * assumption. Resolution order (explicit, documented):
+ *   1. the employee's assigned Locations.timezone
+ *   2. the organization-level Locations record (entity_type='organization')
+ *   3. ATTENDANCE_BUSINESS_TIMEZONE env (deployment-wide override)
+ *   4. the server host timezone — EXPLICIT last-resort fallback so
+ *      deployments without any configured timezone keep the pre-Phase-2
+ *      behavior instead of silently flipping to UTC.
+ *
+ * Storage convention is unchanged: Attendance.date keeps encoding the
+ * business-date CALENDAR KEY as a server-local-midnight instant (the
+ * convention packages/db/shiftCoverage.js workDateKey() already reads), so
+ * shift-assignment coverage resolution stays byte-compatible.
+ * ========================================================================== */
+
+const HOST_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+function isValidTz(tz) {
+  if (!tz || typeof tz !== "string") return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/* tz offset (ms) of `tz` at instant `utcDate` */
+function tzOffsetAt(utcDate, tz) {
+  const dtf = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+  const p = dtf
+    .formatToParts(utcDate)
+    .reduce((a, part) => (a[part.type] = part.value, a), {});
+  const asUtc = Date.UTC(
+    Number(p.year),
+    Number(p.month) - 1,
+    Number(p.day),
+    Number(p.hour) % 24,
+    Number(p.minute),
+    Number(p.second)
+  );
+  return asUtc - utcDate.getTime();
+}
+
+/* Calendar key ('YYYY-MM-DD') of `instant` as seen in `tz`. */
+function zonedKey(instant, tz) {
+  if (!tz || tz === HOST_TZ) return localDayKey(instant);
+  const off = tzOffsetAt(instant, tz);
+  return localDayKey(new Date(instant.getTime() + off));
+}
+
+/* Instant (ms) of `key` 00:00 in `tz` (two-pass offset solve; DST-safe). */
+function keyToInstant(key, tz) {
+  const [y, m, d] = key.split("-").map(Number);
+  const naive = Date.UTC(y, m - 1, d);
+  if (!tz || tz === HOST_TZ) return new Date(y, m - 1, d).getTime();
+  let ts = naive;
+  for (let i = 0; i < 2; i++) {
+    ts = naive - tzOffsetAt(new Date(ts), tz);
+  }
+  return ts;
+}
+
+/* Calendar-key arithmetic ('YYYY-MM-DD' ± days). */
+function shiftKey(key, days) {
+  const [y, m, d] = key.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+/* Business-date row instant (storage convention: server-local midnight). */
+function businessDateInstant(key) {
+  const [y, m, d] = key.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+
+/* Previous business-date row instant (for overnight session lookup). */
+function previousBusinessDateInstant(key) {
+  return businessDateInstant(shiftKey(key, -1));
+}
+
+/* Phase 2.1 — loud (never silent) host fallback: the host timezone is used
+ * ONLY as the documented compatibility fallback when no employee/org/env
+ * timezone is configured, and every distinct fallback context warns once so
+ * operators can configure Locations.timezone or ATTENDANCE_BUSINESS_TIMEZONE.
+ * Switching this fallback to UTC would shift historical business-date keys
+ * for after-midnight punches, so the compatibility value is kept deliberately
+ * (pre-Phase-2 behavior) — see the phase report. */
+const _hostFallbackWarned = new Set();
+function hostFallback(context) {
+  if (!_hostFallbackWarned.has(context)) {
+    _hostFallbackWarned.add(context);
+    console.warn(
+      `[attendance] no configured timezone resolved for ${context}; using host timezone ${HOST_TZ} as the explicit compatibility fallback. Set Locations.timezone (employee or organization) or ATTENDANCE_BUSINESS_TIMEZONE to make the business timezone explicit.`
+    );
+  }
+  return HOST_TZ;
+}
+
+/* Resolve the attendance timezone for an employee (see block comment). */
+async function resolveAttendanceTimezone(employee) {
+  try {
+    // 1. employee's assigned location
+    let location = employee?.location ?? null;
+    if (!location && employee?.locationId) {
+      location = await prisma.locations.findFirst({
+        where: { id: employee.locationId },
+      });
+    }
+    if (isValidTz(location?.timezone)) return location.timezone;
+
+    // 2. organization-level location record
+    const orgLocation = await prisma.locations.findFirst({
+      where: {
+        entityType: "organization",
+        entityId: employee.organizationId,
+        deletedAt: null,
+      },
+    });
+    if (isValidTz(orgLocation?.timezone)) return orgLocation.timezone;
+
+    // 3. deployment-wide override
+    if (isValidTz(process.env.ATTENDANCE_BUSINESS_TIMEZONE)) {
+      return process.env.ATTENDANCE_BUSINESS_TIMEZONE;
+    }
+  } catch (error) {
+    console.log(
+      `resolveAttendanceTimezone(${employee?.id})`,
+      error
+    );
+  }
+  // 4. explicit host fallback (pre-Phase-2 behavior) — warned, never silent
+  return hostFallback(employee?.organizationId || "unknown-org");
+}
+
+/* Minutes since local midnight of `instant` as seen in `tz` (wall clock). */
+function zonedMinutesOfDay(instant, tz) {
+  if (!tz || tz === HOST_TZ) {
+    const d = new Date(instant);
+    return d.getHours() * 60 + d.getMinutes();
+  }
+  const off = tzOffsetAt(instant, tz);
+  const d = new Date(instant.getTime() + off);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+/* Canonical shift time-of-day in minutes — Shifts.startTime/endTime are
+ * stored as 1970-01-01 UTC-encoded instants (shift-service parseHmToDate),
+ * so the UTC accessors are the only correct read (never local getHours:
+ * that is the historical +05:30 lateness skew). */
+function shiftMinutesOfDay(shiftTime) {
+  if (!shiftTime) return null;
+  return shiftTime.getUTCHours() * 60 + shiftTime.getUTCMinutes();
 }
 
 /* ===========================
-   Policy helpers
+   Required-hours helper (Phase 2.1)
+   The legacy getActiveAttendancePolicy + AttendancePolicies thresholds that
+   used to feed computeAttendanceStatus are REMOVED. Classification thresholds
+   now derive from Shift Master only:
+     - required effective minutes = the canonical effective-hours contract
+       (shift-service `calculateEffectiveHours`: effective = gross − break/60,
+       hours rounded to 2dp; effective_hours is a DERIVED proto field, never
+       persisted and never client-supplied — "server derives it").
+     - when the shift carries no configured gross hours, or an inconsistent
+       configuration makes the derivation unusable (break >= gross*60, i.e.
+       effective <= 0), required minutes are null and classification falls
+       back to the documented presence-based behavior (see
+       computeAttendanceStatus) — the inconsistent configuration is reported,
+       never silently overridden.
 =========================== */
 
-async function getActiveAttendancePolicy(organizationId) {
-  try {
-    const policy = await prisma.attendancePolicies.findFirst({
-      where: { deletedAt: null,
-        organizationId,
-        isActive: true,
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
-    if (!policy) {
-      // sensible defaults if none configured
-      return {
-        graceMinutes: 10,
-        halfDayMinutes: 240,
-        fullDayMinutes: 480,
-        allowGeoCheckIn: true,
-        allowOutsideGeo: true,
-        autoMarkAbsent: true,
-        checkInBufferMin: 15,
-        checkOutBufferMin: 15,
-        roundingStrategy: "none",
-        overtimeAllowed: false,
-        minOvertimeMinutes: 30,
-      };
-    }
-
-    return policy;
-  } catch (error) {
-    console.log(`getActiveAttendancePolicy(${organizationId})`, error);
+function requiredEffectiveMinutes(shift) {
+  if (!shift) return null;
+  const gross = Number(shift.grossHours);
+  if (!Number.isFinite(gross) || gross <= 0) return null;
+  const breakRaw = Number(shift.breakMinutes);
+  const breakMin =
+    Number.isFinite(breakRaw) && breakRaw > 0 ? breakRaw : 0;
+  // Mirrors shift-service calculateEffectiveHours exactly (2dp hour parity).
+  const effHours = Math.round((gross - breakMin / 60) * 100) / 100;
+  const effMinutes = Math.round(effHours * 60);
+  if (effMinutes <= 0) {
+    // Inconsistent configuration (break consumes the whole gross window) —
+    // shift-service blocks this at save time (assertBreakWithinGross), so it
+    // can only come from legacy/broken rows. Report + treat as unresolvable.
+    console.warn(
+      `[attendance] inconsistent shift hours on shift ${shift.id} (grossHours=${shift.grossHours}, breakMinutes=${shift.breakMinutes}): effective hours would be <= 0; required-hours classification unavailable`
+    );
+    return null;
   }
-}
-
-async function getActiveNetworkPolicyForAttendance(organizationId) {
-  try {
-    const policy = await prisma.networkPolicies.findFirst({
-      where: { deletedAt: null,
-        organizationId,
-        isActive: true,
-        enforceOn: { in: ["ATTENDANCE", "BOTH"] },
-      },
-      orderBy: { createdAt: "desc" },
-    });
-
-    return policy || null;
-  } catch (error) {
-    console.log(`getActiveNetworkPolicyForAttendance(${organizationId})`, error);
-  }
-}
-
-async function getActiveGeoFences(organizationId) {
-  try {
-    const fences = await prisma.geoFences.findMany({
-      where: { deletedAt: null,
-        organizationId,
-        isActive: true,
-      },
-    });
-    return fences;
-  } catch (error) {
-    console.log(`getActiveGeoFences(${organizationId})`, error);
-  }
-}
-
-/* network/IP enforcement */
-async function enforceNetworkPolicy({ organizationId, ipAddress }) {
-  try {
-    const policy = await getActiveNetworkPolicyForAttendance(organizationId);
-    if (!policy) return; // nothing to enforce
-
-    if (!ipAddress) {
-      throw {
-        code: grpc.status.PERMISSION_DENIED,
-        message: "IP address required by network policy",
-      };
-    }
-
-    const allowed = policy.allowedIPs || [];
-    if (allowed.length && !allowed.includes(ipAddress)) {
-      throw {
-        code: grpc.status.PERMISSION_DENIED,
-        message: "IP address not allowed for attendance",
-      };
-    }
-  } catch (error) {
-    console.log(`enforceNetworkPolicy({ ${organizationId}, ${ipAddress} })`, e);
-  }
-}
-
-/* geofence enforcement */
-async function enforceGeoFence({ organizationId, lat, lon }) {
-  try {
-    const policy = await getActiveAttendancePolicy(organizationId);
-    if (!policy.allowGeoCheckIn) return; // no geo restriction
-
-    const fences = await getActiveGeoFences(organizationId);
-    if (!fences.length) {
-      if (policy.allowOutsideGeo) return;
-      throw {
-        code: grpc.status.PERMISSION_DENIED,
-        message: "No active geofence configured, and outside-geo not allowed",
-      };
-    }
-
-    if (lat == null || lon == null) {
-      if (policy.allowOutsideGeo) return;
-      throw {
-        code: grpc.status.PERMISSION_DENIED,
-        message: "Location required for attendance",
-      };
-    }
-
-    let inside = false;
-    for (const fence of fences) {
-      const d = distanceInMeters(lat, lon, fence.latitude, fence.longitude);
-      if (d <= fence.radiusMeters) {
-        inside = true;
-        break;
-      }
-    }
-
-    if (!inside && !policy.allowOutsideGeo) {
-      throw {
-        code: grpc.status.PERMISSION_DENIED,
-        message: "Outside allowed geofence for attendance",
-      };
-    }
-  } catch (error) {
-    console.log(`enforceGeoFence({ ${organizationId}, ${lat}, ${lon} })`, error);
-  }
+  return effMinutes;
 }
 
 /* ===========================
    Shift lookup for the day
+   Phase 4B-0: delegates to the canonical coverage resolver shared with the
+   shift-assignment service (calendar-date inclusive rule, deterministic
+   latest-validFrom winner, employee->organization boundary). The stored
+   work-date instant (Attendance.date = server-local midnight) is converted
+   to its LOCAL calendar key before resolution, so an IST row for 2026-10-12
+   (stored 2026-10-11T18:30Z) resolves against business date 2026-10-12 —
+   including assignments that START on that day (the previous instant-inclusive
+   lte/gte rule missed first/last-day coverage and could pick an arbitrary row).
 =========================== */
 
-async function getShiftForDate(employeeId, dateOnly) {
+async function getShiftForDate(employeeId, organizationId, workDate) {
   try {
-    const assignment = await prisma.employeeShiftAssignment.findFirst({
-      where: { deletedAt: null,
-        employeeId,
-        validFrom: { lte: dateOnly },
-        OR: [{ validTo: null }, { validTo: { gte: dateOnly } }],
-      },
-      include: { shift: true },
+    const assignment = await resolveCoveringAssignment(prisma, {
+      employeeId,
+      organizationId,
+      businessDate: workDateKey(workDate),
+      includeShift: true,
     });
 
     return assignment?.shift || null;
   } catch (error) {
-    console.log(`getShiftForDate(${employeeId}, ${dateOnly})`, error);
+    console.log(
+      `getShiftForDate(${employeeId}, ${workDate instanceof Date ? workDate.toISOString() : workDate})`,
+      error
+    );
+    return null;
   }
 }
 
@@ -241,9 +329,10 @@ async function getWeeklyOffForDate(employeeId, date) {
    Compute attendance metrics
 =========================== */
 
-async function computeAttendanceStatus({ attendance, shift, policy, weeklyOffDay }) {
+async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) {
   try {
     const result = { ...attendance };
+    const businessTz = tz || HOST_TZ;
 
     const checkIn = attendance.checkIn ? new Date(attendance.checkIn) : null;
     const checkOut = attendance.checkOut ? new Date(attendance.checkOut) : null;
@@ -263,6 +352,13 @@ async function computeAttendanceStatus({ attendance, shift, policy, weeklyOffDay
       orderBy: { createdAt: "asc" },
     })
     for (const log of attendanceLogs) {
+      // Phase 2 — a SYSTEM_AUTO_CLOSE event is a rule-derived closure, never
+      // an employee punch: it must not create a worked-time session pair.
+      // Effective hours count only REAL punch sessions — e.g. a forgotten
+      // check-out after a measured lunch-out still counts the morning
+      // session, while a never-checked-out day contributes zero effective
+      // hours instead of inflating to the closure boundary.
+      if (log.source === "SYSTEM_AUTO_CLOSE") continue;
       if (log.type == 'CHECK_IN') {
         checkInTime = log.createdAt;
       } else if (log.type == 'CHECK_OUT' && checkInTime) {
@@ -270,21 +366,31 @@ async function computeAttendanceStatus({ attendance, shift, policy, weeklyOffDay
         checkInTime = null;
       }
     }
-    const grace = policy.graceMinutes ?? 10;
+    // =====================================================================
+    // Phase 2 — Late-arrival METRIC is independent of any grace/penalty rule:
+    // it records the raw minutes past the scheduled shift start. Semantics:
+    //   - FIXED shifts only: a FLEXIBLE shift has no configured reference
+    //     start time (its stored range is a placeholder), so no fixed-start
+    //     lateness is ever derived for it.
+    //   - Shift start is read via the canonical UTC accessors
+    //     (Shifts.startTime is 1970-01-01 UTC-encoded; local getHours() was
+    //     the historical +05:30 lateness skew) and compared as a wall-clock
+    //     time-of-day in the resolved attendance timezone.
+    // Phase 2.1: the legacy AttendancePolicies.graceMinutes is GONE — TTP
+    // currently carries no allowed-lateness/grace field (reported
+    // configuration gap; capture_config is the proposed home). Classification
+    // below uses the raw metric only (lateMinutes > 0), never a grace value.
+    // =====================================================================
     let lateMinutes = 0;
 
     if (shift && checkIn) {
-      const shiftStart = new Date(attendance.date);
-      shiftStart.setHours(
-        shift.startTime.getHours(),
-        shift.startTime.getMinutes(),
-        0,
-        0
-      );
-
-      const diff = Math.round((checkIn - shiftStart) / 60000);
-      if (diff > grace) {
-        lateMinutes = diff;
+      const shiftType = String(shift.shiftType || "FIXED").toUpperCase();
+      const shiftStartMin = shiftMinutesOfDay(shift.startTime);
+      if (shiftType === "FIXED" && shiftStartMin !== null) {
+        const diff = zonedMinutesOfDay(checkIn, businessTz) - shiftStartMin;
+        if (diff > 0) {
+          lateMinutes = diff; // raw metric, recorded independently
+        }
       }
     }
 
@@ -315,14 +421,49 @@ async function computeAttendanceStatus({ attendance, shift, policy, weeklyOffDay
         status = "PENDING";
       }
     } else {
-      if (effectiveMinutes >= (policy.fullDayMinutes ?? 480)) {
-        status = "PRESENT";
-      } else if (effectiveMinutes >= (policy.halfDayMinutes ?? 240)) {
-        status = "HALF_DAY";
-      } else if (lateMinutes > 0) {
-        status = "LATE";
+      // ===================================================================
+      // Phase 2.1 — documented no-legacy classification. TTP has NO
+      // classification thresholds today (capture_config is an empty schema;
+      // partialDay* are per-request LIMITS and are deliberately never
+      // reinterpreted as day-classification thresholds). The legacy
+      // AttendancePolicies full/half/grace thresholds are removed; the only
+      // authoritative hour requirement left in-schema is Shift Master:
+      //   required minutes = derived shift effective hours (gross − break,
+      //   the canonical calculateEffectiveHours contract).
+      // Mapping (raw late stays independent of the metric):
+      //   effective >= required          -> PRESENT
+      //   effective >= required / 2      -> HALF_DAY
+      //   any raw lateness (late > 0)    -> LATE   (no grace configured)
+      //   otherwise                      -> ABSENT
+      // When required minutes are UNRESOLVABLE (no shift assignment, or the
+      // shift carries no gross hours / an inconsistent gross-vs-break
+      // configuration — reported above), day completion cannot be judged:
+      //   effective > 0 (real measured work) -> PRESENT
+      //   late > 0                           -> LATE
+      //   otherwise                          -> ABSENT
+      // This is an explicitly documented interim behavior; the proposed TTP
+      // addition (capture_config classification settings: grace, half/full
+      // day thresholds) is reported, not invented here.
+      // ===================================================================
+      const requiredMinutes = requiredEffectiveMinutes(shift);
+      if (requiredMinutes !== null) {
+        if (effectiveMinutes >= requiredMinutes) {
+          status = "PRESENT";
+        } else if (effectiveMinutes >= requiredMinutes / 2) {
+          status = "HALF_DAY";
+        } else if (lateMinutes > 0) {
+          status = "LATE";
+        } else {
+          status = "ABSENT";
+        }
       } else {
-        status = "ABSENT";
+        if (effectiveMinutes > 0) {
+          status = "PRESENT";
+        } else if (lateMinutes > 0) {
+          status = "LATE";
+        } else {
+          status = "ABSENT";
+        }
       }
     }
 
@@ -336,7 +477,7 @@ async function computeAttendanceStatus({ attendance, shift, policy, weeklyOffDay
     console.log(
       `computeAttendanceStatus({ ${JSON.stringify(attendance)}, ${JSON.stringify(
         shift
-      )}, ${JSON.stringify(policy)} })`,
+      )} })`,
       error
     );
   }
@@ -434,21 +575,24 @@ const impl = {
         });
       }
 
-      // Enforce network & geo policies
-      await enforceNetworkPolicy({
-        organizationId: employee.organizationId,
-        ipAddress: ip_address,
-      });
+      // Phase 1 — TTP is the SOLE authority for WEB punch eligibility:
+      // resolves the effective Time Tracking Policy for (employee, trusted
+      // organization, work date) and enforces sources ∋ WEB, webClockIn and
+      // the web_config IP allowlist, failing closed on every error mode.
+      // The legacy enforceNetworkPolicy/enforceGeoFence calls that used to
+      // run here are removed (Phase 1), and the legacy AttendancePolicies
+      // status thresholds further below are removed too (Phase 2.1).
+      await enforceWebPunchPolicy({ employee, ipAddress: ip_address });
 
-      await enforceGeoFence({
-        organizationId: employee.organizationId,
-        lat: latitude,
-        lon: longitude,
-      });
+      const now = new Date();
+      // Phase 2 — business date = punch calendar date in the resolved
+      // attendance timezone (employee location → org location → env → host).
+      // Row storage keeps the server-local-midnight calendar-key convention.
+      const tz = await resolveAttendanceTimezone(employee);
+      const punchKey = zonedKey(now, tz);
+      const today = businessDateInstant(punchKey);
 
-      const today = startOfDay(new Date());
-
-      // find or create attendance for today
+      // find or create attendance for the punch's business date
       let attendance = await prisma.attendance.findFirst({
         where: { deletedAt: null,
           employeeId: employee_id,
@@ -456,7 +600,20 @@ const impl = {
         },
       });
 
-      const now = new Date();
+      // Phase 2 — duplicate check-in detection: an OPEN session (checkIn set,
+      // checkOut null) on this business date means the employee is already
+      // clocked in. A repeated request (retry / double-tap) must NOT open a
+      // second session nor pollute the punch history — it is an idempotent
+      // no-op. An open session from the PREVIOUS business date (employee
+      // forgot to check out) never blocks today's punch; it is left for the
+      // missing-punch sweeper to close with a distinguishable system event.
+      if (attendance && attendance.checkIn && !attendance.checkOut) {
+        return callback(null, {
+          attendance: mapAttendanceToProto(attendance),
+          success: true,
+          message: "Already checked in",
+        });
+      }
 
       if (!attendance) {
         attendance = await prisma.attendance.create({
@@ -474,7 +631,11 @@ const impl = {
           },
         });
       } else {
-        // if already checked-in, we don't override, we just log adjustment
+        // Business-date row exists. Either it is an empty legacy row
+        // (checkIn null) or it holds a COMPLETED earlier session — reopen it
+        // for a new session (checkOut back to null while the new session
+        // runs). The earlier CHECK_IN/CHECK_OUT log pair keeps the first
+        // session's raw punch history intact; raw events are never rewritten.
         if (!attendance.checkIn) {
           attendance = await prisma.attendance.update({
             where: { id: attendance.id },
@@ -505,7 +666,7 @@ const impl = {
         data: { deletedAt: null,
           attendanceId: attendance.id,
           type: "CHECK_IN",
-          ipAddress: ip_address ?? null,
+          ipAddress: ip_address || null,
           geoLocation:
             latitude != null && longitude != null
               ? { latitude, longitude }
@@ -514,30 +675,52 @@ const impl = {
         },
       });
 
-      const policy = await getActiveAttendancePolicy(employee.organizationId);
-      const shift = await getShiftForDate(employee_id, today);
+      const shift = await getShiftForDate(employee_id, employee.organizationId, today);
       const weeklyOffDay = await getWeeklyOffForDate(employee_id, attendance.date);
 
       // recompute metrics
-      const computed = computeAttendanceStatus({
+      // Phase 4B-0: computeAttendanceStatus is async (reads attendance logs and
+      // approved leaves) — its result MUST be awaited before the dependent
+      // persistence below. Without the await all four fields were `undefined`
+      // (Prisma skips undefined), so punches never persisted any computed
+      // metric or status; only RecomputeAttendance did. If the computation
+      // itself fails it already logs and returns undefined — the punch above
+      // has been written, so the metric update is skipped and the punched row
+      // is returned unchanged instead of failing the punch with an INTERNAL.
+      const computed = await computeAttendanceStatus({
         attendance,
         shift,
-        policy,
         weeklyOffDay,
+        tz,
       });
 
-      const updated = await prisma.attendance.update({
-        where: { id: attendance.id },
-        data: {
-          grossHours: computed.grossHours,
-          effectiveHours: computed.effectiveHours,
-          lateArrivalMinutes: computed.lateArrivalMinutes,
-          status: computed.status,
-        },
-      });
+      // Phase 2 — persist metrics. grossHours is persisted ONLY for CLOSED
+      // sessions: while a session is open its elapsed value is a moving
+      // target (Date.now()), and re-persisting it on every punch/read made
+      // the stored value grow without bound. Open sessions still RETURN the
+      // computed in-memory elapsed below for display; the stored row stays
+      // stable until the session is closed by a checkout or the sweeper.
+      const updated = computed
+        ? await prisma.attendance.update({
+            where: { id: attendance.id },
+            data: {
+              ...(attendance.checkOut ? { grossHours: computed.grossHours } : {}),
+              effectiveHours: computed.effectiveHours,
+              lateArrivalMinutes: computed.lateArrivalMinutes,
+              status: computed.status,
+            },
+          })
+        : attendance;
+
+      // Response carries fresh computed values (including open-session
+      // elapsed gross for display) without persisting them.
+      const responseData =
+        computed && !updated.checkOut
+          ? { ...updated, grossHours: computed.grossHours }
+          : updated;
 
       return callback(null, {
-        attendance: mapAttendanceToProto(updated),
+        attendance: mapAttendanceToProto(responseData),
         success: true,
         message: "Successfully checked-in",
       });
@@ -577,62 +760,140 @@ const impl = {
         });
       }
 
-      await enforceNetworkPolicy({
-        organizationId: employee.organizationId,
-        ipAddress: ip_address,
-      });
-
-      await enforceGeoFence({
-        organizationId: employee.organizationId,
-        lat: latitude,
-        lon: longitude,
-      });
-
-      const today = startOfDay(new Date());
-
-      let attendance = await prisma.attendance.findFirst({
-        where: { deletedAt: null,
-          employeeId: employee_id,
-          date: today,
-        },
-      });
+      // Phase 1 — clock-out enforces the SAME effective TTP, sources,
+      // webClockIn and IP-allowlist rules as clock-in (single gate).
+      await enforceWebPunchPolicy({ employee, ipAddress: ip_address });
 
       const now = new Date();
+      // Phase 2 — same resolved business-date/timezone convention as CheckIn.
+      const tz = await resolveAttendanceTimezone(employee);
+      const punchKey = zonedKey(now, tz);
+
+      // Phase 2 — attach the checkout to the employee's valid OPEN session:
+      // the most recent row with checkIn set and checkOut null on this
+      // business date OR the previous one (post-midnight checkout attaches to
+      // yesterday's session instead of creating a duplicate new-day row).
+      // A checkout never CREATES a row anymore — the old "checkout without
+      // check-in" path produced orphan single-punch attendance records.
+      const openSessions = await prisma.attendance.findMany({
+        where: {
+          deletedAt: null,
+          employeeId: employee_id,
+          checkIn: { not: null },
+          checkOut: null,
+          date: {
+            in: [
+              businessDateInstant(punchKey),
+              previousBusinessDateInstant(punchKey),
+            ],
+          },
+        },
+        orderBy: { date: "desc" },
+        take: 1,
+      });
+      let attendance = openSessions[0] || null;
 
       if (!attendance) {
-        // no check-in but checking out → create row & mark accordingly
-        attendance = await prisma.attendance.create({
-          data: {
-            organizationId: employee.organizationId,
+        // No open session. If this business date's row is already closed,
+        // the request is a duplicate checkout → idempotent no-op (no new
+        // log; the stored checkOut is never overwritten or re-closed).
+        const todayRow = await prisma.attendance.findFirst({
+          where: {
+            deletedAt: null,
             employeeId: employee_id,
-            date: today,
-            checkIn: null,
-            checkOut: now,
-            location:
-              latitude != null && longitude != null
-                ? { latitude, longitude }
-                : null,
-            deletedAt: null
+            date: businessDateInstant(punchKey),
           },
         });
-      } else {
-        attendance = await prisma.attendance.update({
-          where: { id: attendance.id },
-          data: {
-            checkOut: now,
-            location:
-              latitude != null && longitude != null
-                ? { latitude, longitude }
-                : attendance.location,
+        if (todayRow && todayRow.checkIn && todayRow.checkOut) {
+          return callback(null, {
+            attendance: mapAttendanceToProto(todayRow),
+            success: true,
+            message: "Already checked out",
+          });
+        }
+        // Overnight retry: a PREVIOUS-business-date session that was closed
+        // earlier during the current business day (its checkOut falls on
+        // today's key) — same idempotent no-op semantics.
+        const prevRow = await prisma.attendance.findFirst({
+          where: {
+            deletedAt: null,
+            employeeId: employee_id,
+            date: previousBusinessDateInstant(punchKey),
           },
+        });
+        if (
+          prevRow &&
+          prevRow.checkIn &&
+          prevRow.checkOut &&
+          zonedKey(prevRow.checkOut, tz) === punchKey
+        ) {
+          return callback(null, {
+            attendance: mapAttendanceToProto(prevRow),
+            success: true,
+            message: "Already checked out",
+          });
+        }
+        // Nothing to close at all (never checked in, or the open session is
+        // stale/outside the permitted window below).
+        return callback({
+          code: grpc.status.NOT_FOUND,
+          message: "No open attendance session to check out of",
         });
       }
+
+      // Permitted session duration: when the session's resolved shift carries
+      // maxShiftDurationHours it bounds how old an open session may be and
+      // still accept a checkout. An expired session is stale — it belongs to
+      // the missing-punch sweeper (system close) or a regularisation
+      // correction — and must never be attached to an unrelated late
+      // checkout. Without configured max, the today/previous-business-date
+      // window above is the permitted duration.
+      const sessionShift = await getShiftForDate(
+        employee_id,
+        attendance.organizationId,
+        attendance.date
+      );
+      const maxSessionHours = Number(sessionShift?.maxShiftDurationHours) || null;
+      if (
+        maxSessionHours &&
+        now.getTime() - new Date(attendance.checkIn).getTime() >
+          maxSessionHours * 3600e3
+      ) {
+        return callback({
+          code: grpc.status.NOT_FOUND,
+          message: `Open session expired (exceeds the configured ${maxSessionHours}-hour maximum session duration)`,
+        });
+      }
+
+      // Double-close guard: only a row that is still open may be closed (a
+      // concurrent request may have closed it between lookup and update).
+      const closed = await prisma.attendance.updateMany({
+        where: { id: attendance.id, checkOut: null, deletedAt: null },
+        data: {
+          checkOut: now,
+          location:
+            latitude != null && longitude != null
+              ? { latitude, longitude }
+              : undefined,
+        },
+      });
+      if (closed.count === 0) {
+        const current = await prisma.attendance.findFirst({
+          where: { id: attendance.id, deletedAt: null },
+        });
+        return callback(null, {
+          attendance: mapAttendanceToProto(current),
+          success: true,
+          message: "Already checked out",
+        });
+      }
+      attendance = { ...attendance, checkOut: now };
 
       await prisma.attendanceLogs.create({
         data: { deletedAt: null,
           attendanceId: attendance.id,
           type: "CHECK_OUT",
-          ipAddress: ip_address ?? null,
+          ipAddress: ip_address || null,
           geoLocation:
             latitude != null && longitude != null
               ? { latitude, longitude }
@@ -641,26 +902,35 @@ const impl = {
         },
       });
 
-      const policy = await getActiveAttendancePolicy(employee.organizationId);
-      const shift = await getShiftForDate(employee_id, today);
+      // Resolve against the SESSION's business date (attendance.date), so a
+      // post-midnight checkout computes the shift/weekly-off of the day the
+      // session belongs to — not the day the checkout happened.
+      const shift = await getShiftForDate(employee_id, employee.organizationId, attendance.date);
       const weeklyOffDay = await getWeeklyOffForDate(employee_id, attendance.date);
 
-      const computed = computeAttendanceStatus({
+      // Phase 4B-0: await the async computation before persisting (same fix as
+      // CheckIn — see the detailed comment there). The punch (attendance row +
+      // CHECK_OUT log) is already written above; a failed computation skips
+      // only the metric update and returns the punched row unchanged.
+      const computed = await computeAttendanceStatus({
         attendance,
         shift,
-        policy,
         weeklyOffDay,
+        tz,
       });
 
-      const updated = await prisma.attendance.update({
-        where: { id: attendance.id },
-        data: {
-          grossHours: computed.grossHours,
-          effectiveHours: computed.effectiveHours,
-          lateArrivalMinutes: computed.lateArrivalMinutes,
-          status: computed.status,
-        },
-      });
+      // Session is now closed → gross hours are final and safe to persist.
+      const updated = computed
+        ? await prisma.attendance.update({
+            where: { id: attendance.id },
+            data: {
+              grossHours: computed.grossHours,
+              effectiveHours: computed.effectiveHours,
+              lateArrivalMinutes: computed.lateArrivalMinutes,
+              status: computed.status,
+            },
+          })
+        : attendance;
 
       return callback(null, {
         attendance: mapAttendanceToProto(updated),
@@ -732,6 +1002,25 @@ const impl = {
         });
       }
 
+      // Phase 4A′.1 — organization isolation AT THE WRITE. The gateway proves
+      // the target employee is inside the admin's trusted organization before
+      // forwarding; the same invariant is re-checked here so a forged
+      // organization_id on a direct/internal call can neither point the write
+      // at another organization nor stamp a row whose organizationId
+      // contradicts the employee's own record. The row below is always
+      // stamped with the employee's own organizationId (same derivation rule
+      // CheckIn already applies), so lookup and write are both unscoped-
+      // bypass-proof.
+      if (
+        String(organization_id).trim().toLowerCase() !==
+        String(employee.organizationId).trim().toLowerCase()
+      ) {
+        return callback({
+          code: grpc.status.PERMISSION_DENIED,
+          message: "Employee does not belong to the organization",
+        });
+      }
+
       const attendanceDate = startOfDay(parseDate(date));
       if (!attendanceDate) {
         return callback({
@@ -756,7 +1045,10 @@ const impl = {
 
       const attendance = await prisma.attendance.create({
         data: {
-          organizationId: organization_id,
+          // Phase 4A′.1: derived from the trusted employee record above —
+          // the request body can no longer influence which organization the
+          // row is written under (mismatched org is rejected before this).
+          organizationId: employee.organizationId,
           employeeId: employee_id,
           date: attendanceDate,
           checkIn: parseDate(check_in),
@@ -837,30 +1129,44 @@ const impl = {
         });
       }
 
-      const policy = await getActiveAttendancePolicy(employee.organizationId);
-      const shift = await getShiftForDate(employee_id, d);
+      const shift = await getShiftForDate(employee_id, employee.organizationId, d);
       const weeklyOffDay = await getWeeklyOffForDate(employee_id, d);
+      const tz = await resolveAttendanceTimezone(employee);
 
       const computed = await computeAttendanceStatus({
         attendance,
         shift,
-        policy,
         weeklyOffDay,
+        tz,
       });
 
+      // Phase 2 — this endpoint is the portal's RECOMPUTE-ON-READ path: it
+      // runs on every read of today's attendance. While a session is still
+      // open, its gross hours are a moving target (Date.now() − checkIn);
+      // persisting them here made the stored value grow without bound on
+      // repeated reads. For open sessions only the stable fields (effective,
+      // late, status) are persisted — the stored row stays fixed until the
+      // session is closed by a checkout or the missing-punch sweeper. The
+      // RESPONSE below still carries the fresh computed elapsed for display.
+      const updated = computed
+        ? await prisma.attendance.update({
+            where: { id: attendance.id },
+            data: {
+              ...(attendance.checkOut ? { grossHours: computed.grossHours } : {}),
+              effectiveHours: computed.effectiveHours,
+              lateArrivalMinutes: computed.lateArrivalMinutes,
+              status: computed.status,
+            },
+          })
+        : attendance;
 
-      const updated = await prisma.attendance.update({
-        where: { id: attendance.id },
-        data: {
-          grossHours: computed.grossHours,
-          effectiveHours: computed.effectiveHours,
-          lateArrivalMinutes: computed.lateArrivalMinutes,
-          status: computed.status,
-        },
-      });
+      const responseData =
+        computed && !updated.checkOut
+          ? { ...updated, grossHours: computed.grossHours }
+          : updated;
 
       return callback(null, {
-        attendance: mapAttendanceToProto(updated),
+        attendance: mapAttendanceToProto(responseData),
         success: true,
         message: "Attendance re-computed successfully",
       });
@@ -915,14 +1221,19 @@ const impl = {
       });
 
       // Recompute status for each record to reflect latest leave/holiday/weekly-off state
+      // Phase 2: same resolved business-date timezone as the punch path
+      // (single employee per request). This is a READ path — it never
+      // persists computed values, so open-session metrics cannot grow here.
       const recomputed = [];
+      const listTz = records.length
+        ? await resolveAttendanceTimezone(records[0].employee)
+        : HOST_TZ;
       for (const rec of records) {
         try {
           const d = new Date(rec.date);
-          const shift = await getShiftForDate(employee_id, d);
-          const policy = await getActiveAttendancePolicy(rec.organizationId);
+          const shift = await getShiftForDate(employee_id, rec.organizationId, d);
           const weeklyOffDay = await getWeeklyOffForDate(employee_id, d);
-          const computed = await computeAttendanceStatus({ attendance: rec, shift, policy, weeklyOffDay });
+          const computed = await computeAttendanceStatus({ attendance: rec, shift, weeklyOffDay, tz: listTz });
           recomputed.push({ ...rec, status: computed.status });
         } catch {
           recomputed.push(rec);
@@ -1777,6 +2088,11 @@ async function main() {
   const server = new grpc.Server();
 
   server.addService(attendanceProto.AttendanceService.service, impl);
+  // Phase 1 — Time Tracking Policy foundation on the same gRPC server.
+  server.addService(
+    timeTrackingPolicyProto.TimeTrackingPolicyService.service,
+    timeTrackingPolicyImpl
+  );
 
   await new Promise((resolve, reject) => {
     server.bindAsync(
@@ -1787,6 +2103,27 @@ async function main() {
   });
 
   console.log(`[attendance-service] gRPC running on :${PORT}`);
+
+  // Phase 2 — missing clock-out sweeper. Opt-in per environment via
+  // ATTENDANCE_MISSING_PUNCH_SWEEP=1 (an operational kill-switch, not a
+  // product policy field): without it, forgotten sessions are left untouched
+  // and sweepMissingPunches() only runs when called directly (tests).
+  // The close is idempotent and rule-derived — see missingPunchSweeper.js.
+  if (process.env.ATTENDANCE_MISSING_PUNCH_SWEEP === "1") {
+    const runSweep = () =>
+      sweepMissingPunches().catch((e) =>
+        console.error("[missingPunchSweeper]", e)
+      );
+    setTimeout(runSweep, 30 * 1000); // first pass shortly after boot
+    setInterval(runSweep, 5 * 60 * 1000);
+    console.log(
+      "[attendance-service] missing-punch sweeper ENABLED (first run +30s, then every 5 min)"
+    );
+  } else {
+    console.log(
+      "[attendance-service] missing-punch sweeper disabled (set ATTENDANCE_MISSING_PUNCH_SWEEP=1 to enable)"
+    );
+  }
 
   const shutdown = async (signal) => {
     console.log(

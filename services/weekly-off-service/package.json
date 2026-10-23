@@ -6,8 +6,8 @@
         "start": "node server.js"
     },
     "dependencies": {
-        "@jury-hrms/db": "workspace:*",
-        "@jury-hrms/proto": "workspace:*",
+        "@jury-hrms/db": "*",
+        "@jury-hrms/proto": "*",
         "dotenv": "^16.4.7"
     }
 }

@@ -1,0 +1,198 @@
+syntax = "proto3";
+
+package time_tracking_policy;
+
+// ============================================================
+// Phase 1 — Attendance foundation: Time Tracking Policy.
+// Foundation only (identity / sections / assignment / resolution).
+// No check-in, punches, remote, regularisation, approval or
+// biometric processing RPCs — those belong to later phases.
+// ============================================================
+
+service TimeTrackingPolicyService {
+  // Policy CRUD (foundation)
+  rpc CreateTimeTrackingPolicy (CreateTimeTrackingPolicyRequest) returns (TimeTrackingPolicyResponse);
+  rpc UpdateTimeTrackingPolicy (UpdateTimeTrackingPolicyRequest) returns (TimeTrackingPolicyResponse);
+  // Section-by-section persistence (wizard Save & Continue): validates and
+  // writes ONLY the submitted section; every other section and root field is
+  // preserved untouched.
+  rpc UpdateTimeTrackingPolicySection (UpdateTimeTrackingPolicySectionRequest) returns (TimeTrackingPolicyResponse);
+  rpc GetTimeTrackingPolicy    (GetTimeTrackingPolicyRequest)    returns (TimeTrackingPolicyResponse);
+  rpc ListTimeTrackingPolicies (ListTimeTrackingPoliciesRequest) returns (ListTimeTrackingPoliciesResponse);
+  rpc ArchiveTimeTrackingPolicy (ArchiveTimeTrackingPolicyRequest) returns (TimeTrackingPolicyResponse);
+
+  // Effective-dated assignment
+  rpc AssignTimeTrackingPolicy (AssignTimeTrackingPolicyRequest) returns (AssignTimeTrackingPolicyResponse);
+  // Phase 3 — atomic bulk assignment: validates the whole batch and creates
+  // every row inside ONE transaction (no partial success). The single new
+  // RPC added for employee allocation; all reads stay on existing RPCs /
+  // gateway composition.
+  rpc BulkAssignTimeTrackingPolicy (BulkAssignTimeTrackingPolicyRequest) returns (BulkAssignTimeTrackingPolicyResponse);
+  rpc ListTimeTrackingPolicyAssignments (ListTimeTrackingPolicyAssignmentsRequest) returns (ListTimeTrackingPolicyAssignmentsResponse);
+
+  // Resolution: which policy applies to an employee on a date
+  rpc ResolveTimeTrackingPolicy (ResolveTimeTrackingPolicyRequest) returns (ResolveTimeTrackingPolicyResponse);
+}
+
+/* =============== Policy object =============== */
+
+message TimeTrackingPolicy {
+  string id = 1;
+  string organization_id = 2;
+  string name = 3;
+  string description = 4;
+  string status = 5;   // DRAFT | ACTIVE | ARCHIVED
+  bool   is_default = 6;
+  repeated string sources = 7; // BIO_METRIC | WEB | REMOTE (explicit, never inferred)
+
+  // Validated configuration sections as JSON strings (strict Zod contract
+  // enforced by the attendance-service before persistence).
+  string capture_json = 8;
+  string regularisation_json = 9;
+  string remote_json = 10;
+  string web_json = 11;
+  string approval_json = 12;
+
+  string created_at = 13;
+  string updated_at = 14;
+}
+
+/* =============== Create / Update =============== */
+
+message CreateTimeTrackingPolicyRequest {
+  string organization_id = 1;
+  string name = 2;
+  string description = 3;
+  string status = 4;   // optional: DRAFT | ACTIVE ("" -> DRAFT)
+  bool   is_default = 5;
+  repeated string sources = 6; // required: at least one of BIO_METRIC | WEB | REMOTE
+
+  // Optional per-section JSON; "" -> schema defaults on create.
+  string capture_json = 7;
+  string regularisation_json = 8;
+  string remote_json = 9;
+  string web_json = 10;
+  string approval_json = 11;
+}
+
+message UpdateTimeTrackingPolicyRequest {
+  string policy_id = 1;
+  string organization_id = 2; // ownership scope (trusted context)
+  string name = 3;
+  string description = 4;
+  string status = 5;          // "" -> keep current (DRAFT | ACTIVE only)
+  bool   is_default = 6;
+  repeated string sources = 7; // empty -> keep current
+
+  // "" on any section -> keep current section value.
+  string capture_json = 8;
+  string regularisation_json = 9;
+  string remote_json = 10;
+  string web_json = 11;
+  string approval_json = 12;
+}
+
+message UpdateTimeTrackingPolicySectionRequest {
+  string policy_id = 1;
+  string organization_id = 2; // ownership scope (trusted context)
+  string section = 3;         // capture | regularisation | remote | web | approval
+  string section_json = 4;    // required: strict Zod-validated JSON object
+}
+
+message GetTimeTrackingPolicyRequest {
+  string policy_id = 1;
+  string organization_id = 2;
+}
+
+message ArchiveTimeTrackingPolicyRequest {
+  string policy_id = 1;
+  string organization_id = 2;
+}
+
+message ListTimeTrackingPoliciesRequest {
+  string organization_id = 1;
+}
+
+/* =============== Assignment (effective-dated) =============== */
+
+message TimeTrackingPolicyAssignment {
+  string id = 1;
+  string organization_id = 2;
+  string policy_id = 3;
+  string employee_id = 4;
+  string effective_from = 5; // "YYYY-MM-DD"
+  string effective_to = 6;   // "YYYY-MM-DD" ("" = open ended)
+  string created_at = 7;
+  string updated_at = 8;
+}
+
+message AssignTimeTrackingPolicyRequest {
+  string organization_id = 1; // trusted context scope
+  string employee_id = 2;
+  string policy_id = 3;
+  string effective_from = 4; // "YYYY-MM-DD" required
+  string effective_to = 5;   // "YYYY-MM-DD" optional ("" = open ended)
+}
+
+message AssignTimeTrackingPolicyResponse {
+  TimeTrackingPolicyAssignment assignment = 1;
+  string message = 2;
+  bool success = 3;
+}
+
+message BulkAssignTimeTrackingPolicyRequest {
+  string organization_id = 1; // trusted context scope
+  string policy_id = 2;       // must belong to organization_id AND be ACTIVE
+  repeated string employee_ids = 3; // every employee must belong to organization_id
+  string effective_from = 4;  // "YYYY-MM-DD" required
+  string effective_to = 5;    // "YYYY-MM-DD" optional ("" = open ended)
+}
+
+message BulkAssignTimeTrackingPolicyResponse {
+  int32 assigned_count = 1; // number of assignments created (== employee_ids count on success)
+  string message = 2;
+  bool success = 3;
+}
+
+message ListTimeTrackingPolicyAssignmentsRequest {
+  string organization_id = 1;
+  string policy_id = 2;   // optional filter
+  string employee_id = 3; // optional filter
+}
+
+message ListTimeTrackingPolicyAssignmentsResponse {
+  repeated TimeTrackingPolicyAssignment assignments = 1;
+  string message = 2;
+  bool success = 3;
+}
+
+/* =============== Resolution =============== */
+
+message ResolveTimeTrackingPolicyRequest {
+  string organization_id = 1;
+  string employee_id = 2;
+  string date = 3; // "YYYY-MM-DD" optional -> today
+}
+
+message ResolveTimeTrackingPolicyResponse {
+  bool resolved = 1;
+  string reason = 2; // ASSIGNMENT | ORG_DEFAULT | NONE
+  TimeTrackingPolicy policy = 3;
+  string assignment_id = 4; // set when reason == ASSIGNMENT
+  string message = 5;
+  bool success = 6;
+}
+
+/* =============== Shared responses =============== */
+
+message TimeTrackingPolicyResponse {
+  TimeTrackingPolicy policy = 1;
+  string message = 2;
+  bool success = 3;
+}
+
+message ListTimeTrackingPoliciesResponse {
+  repeated TimeTrackingPolicy policies = 1;
+  string message = 2;
+  bool success = 3;
+}

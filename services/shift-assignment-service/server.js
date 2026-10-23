@@ -1,5 +1,11 @@
 import { grpc, loadProto } from "@jury-hrms/proto";
 import { prisma } from "@jury-hrms/db/client.js";
+// Phase 4B-0: canonical covering(D) predicate/order shared with the
+// attendance service (single date-aware shift-resolution path).
+import {
+  coveringAssignmentWhere,
+  COVERING_ASSIGNMENT_ORDER_BY,
+} from "@jury-hrms/db/shiftCoverage.js";
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -154,43 +160,44 @@ async function hasOverlap({ employeeId, from, to, excludeId = null, db = prisma 
 }
 
 /**
- * Clear attendance adjustments in a date range for an employee.
- * - Resets REGULARISED attendance records back to PENDING
- * - Soft-deletes approved AttendanceRegularisation records
- * Called when a new shift/weekly-off assignment is created or updated
- * within a date range that may contain prior adjustments.
+ * Flag attendance in a date range for recalculation after a shift/weekly-off
+ * assignment change is created or updated within that range.
+ * - REGULARISED records are reset to PENDING so the day is re-evaluated under
+ *   the new schedule. STATUS-ONLY: the applied check-in/check-out times are
+ *   preserved (raw punches additionally live in AttendanceLogs), and the
+ *   approved AttendanceRegularisation record is preserved as audit history.
+ * Phase 4A′: this function no longer nulls check-in/check-out and no longer
+ * soft-deletes approved regularisation records — roster changes must never
+ * destroy historical attendance or approved corrections. Resetting the
+ * attendance STATUS is retained because it is workflow-compatible:
+ *   - payroll-neutral (REGULARISED and PENDING both fall through to the
+ *     default absent branch in Payroll.handler.js),
+ *   - RecomputeAttendance already overwrites the stored status with the
+ *     computed one on every recompute (REGULARISED is transient in practice),
+ *   - re-regularisation stays possible (the duplicate guard only blocks
+ *     PENDING requests, not APPROVED history).
  */
 async function clearAttendanceAdjustments(employeeId, from, to, db = prisma) {
   const rangeStart = from;
   const rangeEnd = to || new Date("9999-12-31T23:59:59.999Z");
 
-  // 1. Reset REGULARISED attendance records back to PENDING and clear adjusted times
+  // Reset REGULARISED attendance records back to PENDING (times preserved)
   const resetResult = await db.attendance.updateMany({
     where: {
       employeeId,
       date: { gte: rangeStart, lte: rangeEnd },
       status: "REGULARISED",
     },
-    data: { status: "PENDING", checkIn: null, checkOut: null },
+    data: { status: "PENDING" },
   });
 
-  // 2. Soft-delete approved AttendanceRegularisation records in range
-  const deleteResult = await db.attendanceRegularisation.updateMany({
-    where: {
-      employeeId,
-      date: { gte: rangeStart, lte: rangeEnd },
-      status: "APPROVED",
-    },
-    data: { deletedAt: new Date() },
-  });
-
-  if (resetResult.count > 0 || deleteResult.count > 0) {
+  if (resetResult.count > 0) {
     console.log(
-      `[clearAttendanceAdjustments] employee=${employeeId}, range=${rangeStart.toISOString()}..${rangeEnd.toISOString()}, reset=${resetResult.count}, deleted_regs=${deleteResult.count}`
+      `[clearAttendanceAdjustments] employee=${employeeId}, range=${rangeStart.toISOString()}..${rangeEnd.toISOString()}, reset=${resetResult.count} (check-in/check-out and approved regularisations preserved)`
     );
   }
 
-  return { resetCount: resetResult.count, deletedRegCount: deleteResult.count };
+  return { resetCount: resetResult.count };
 }
 
 const impl = {
@@ -760,14 +767,10 @@ const impl = {
       const plan = [];
       const errors = [];
       for (const id of ids) {
+        // Phase 4B-0: shared canonical covering(D) predicate (same rule as before).
         const covering = await prisma.employeeShiftAssignment.findFirst({
-          where: {
-            employeeId: id,
-            deletedAt: null,
-            validFrom: { lt: dayEnd },
-            OR: [{ validTo: null }, { validTo: { gte: dayStart } }],
-          },
-          orderBy: [{ validFrom: "desc" }, { createdAt: "desc" }],
+          where: coveringAssignmentWhere({ employeeId: id, businessDate: effKey }),
+          orderBy: COVERING_ASSIGNMENT_ORDER_BY,
         });
 
         if (!covering) {
@@ -1020,14 +1023,11 @@ const impl = {
       const closeAt = addUtcDays(effDate, -1);
 
       // Covering assignment at D (date-only, inclusive)
+      // Phase 4B-0: predicate/order shared with Move/Swap/Rotate and the
+      // attendance service via @jury-hrms/db/shiftCoverage.js (same rule).
       const covering = await prisma.employeeShiftAssignment.findFirst({
-        where: {
-          employeeId: employee_id,
-          deletedAt: null,
-          validFrom: { lt: dayEnd },
-          OR: [{ validTo: null }, { validTo: { gte: dayStart } }],
-        },
-        orderBy: [{ validFrom: "desc" }, { createdAt: "desc" }],
+        where: coveringAssignmentWhere({ employeeId: employee_id, businessDate: effKey }),
+        orderBy: COVERING_ASSIGNMENT_ORDER_BY,
         include: {
           employee: { include: { designation: true } },
           shift: true,
@@ -1297,14 +1297,10 @@ const impl = {
       // ---- Validation phase (no writes): resolve coverings AS OF D (never today-only) ----
       const coverings = {};
       for (const id of [employee_a_id, employee_b_id]) {
+        // Phase 4B-0: shared canonical covering(D) predicate (same rule as before).
         const covering = await prisma.employeeShiftAssignment.findFirst({
-          where: {
-            employeeId: id,
-            deletedAt: null,
-            validFrom: { lt: dayEnd },
-            OR: [{ validTo: null }, { validTo: { gte: dayStart } }],
-          },
-          orderBy: [{ validFrom: "desc" }, { createdAt: "desc" }],
+          where: coveringAssignmentWhere({ employeeId: id, businessDate: effKey }),
+          orderBy: COVERING_ASSIGNMENT_ORDER_BY,
           include: {
             employee: { include: { designation: true } },
             shift: true,
@@ -1591,13 +1587,9 @@ const impl = {
       const empIds = orgEmployees.filter((e) => !e.deletedAt).map((e) => e.id);
       const coverings = empIds.length
         ? await prisma.employeeShiftAssignment.findMany({
-            where: {
-              employeeId: { in: empIds },
-              deletedAt: null,
-              validFrom: { lt: dayEnd },
-              OR: [{ validTo: null }, { validTo: { gte: dayStart } }],
-            },
-            orderBy: [{ validFrom: "desc" }, { createdAt: "desc" }],
+            // Phase 4B-0: shared canonical covering(D) predicate (same rule as before).
+            where: coveringAssignmentWhere({ employeeId: { in: empIds }, businessDate: effKey }),
+            orderBy: COVERING_ASSIGNMENT_ORDER_BY,
             include: {
               employee: { include: { designation: true } },
               shift: true,

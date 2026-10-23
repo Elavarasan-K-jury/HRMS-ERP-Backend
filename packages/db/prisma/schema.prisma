@@ -108,6 +108,8 @@ model Organizations {
   leaveTypes                    LeaveTypes[]
   geoFences                     GeoFences[]
   attendancePolicies            AttendancePolicies[]
+  timeTrackingPolicies          TimeTrackingPolicies[]
+  timeTrackingPolicyAssignments TimeTrackingPolicyAssignments[]
   shiftPolicies                 ShiftPolicies[]
    holidayPolicies               HolidayPolicies[]
    holidayPolicyAssignments      EmployeeHolidayPolicyAssignment[]
@@ -599,6 +601,7 @@ model OrganizationEmployees {
   ExpenseApprovals            Expenses[]                            @relation("ExpenseApprover")
   MyExpenses                  Expenses[]                            @relation("MyExpenses")
   roleAssignments             EmployeeRoleAssignments[]             @relation("EmployeeRoleAssignments")
+  timeTrackingPolicyAssignments TimeTrackingPolicyAssignments[]
   employeeDocumentAssignments EmployeeDocumentAssignment[]
   employeeDocumentSubmissions EmployeeDocumentSubmission[]
   relationships               EmployeeRelationship[]
@@ -660,6 +663,16 @@ enum AttendanceMode {
   WORK_FROM_HOME
   ON_DUTY
   PARTIAL_DAY
+}
+
+// HOW attendance time was captured (Phase 1 — new attendance foundation).
+// Kept strictly separate from AttendanceMode (day-kind: OFFICE / WORK_FROM_HOME /
+// ON_DUTY / PARTIAL_DAY). A day may combine any source with any mode, e.g.
+// WEB + OFFICE, REMOTE + WORK_FROM_HOME, BIO_METRIC + OFFICE.
+enum AttendanceSource {
+  BIO_METRIC
+  WEB
+  REMOTE
 }
 
 model Attendance {
@@ -1088,6 +1101,72 @@ model AttendancePolicies {
   createdAt    DateTime      @default(now()) @map("created_at")
   updatedAt    DateTime      @updatedAt @map("updated_at")
   deletedAt    DateTime?     @map("deleted_at")
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 — Attendance foundation: Time Tracking Policy (new flow).
+// The Admin UI Time Tracking Policy wizard is the source of truth; config is
+// stored as five validated JSON sections (capture / regularisation / remote /
+// web / approval) instead of dozens of columns. Validation lives in
+// attendance-service policyConfig.js — every section is parsed against a
+// strict schema before it is written.
+// ---------------------------------------------------------------------------
+enum TimeTrackingPolicyStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+model TimeTrackingPolicies {
+  id             String                  @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String                  @map("organization_id") @db.ObjectId
+  name           String
+  description    String?
+  status         TimeTrackingPolicyStatus @default(DRAFT)
+  isDefault      Boolean                 @default(false) @map("is_default")
+
+  // Explicit source selection (never inferred from section config values).
+  sources AttendanceSource[]
+
+  // Validated configuration sections (strict Zod contract in the service).
+  captureConfig        Json @map("capture_config")
+  regularisationConfig Json @map("regularisation_config")
+  remoteConfig         Json @map("remote_config")
+  webConfig            Json @map("web_config")
+  approvalConfig       Json @map("approval_config")
+
+  organization Organizations                   @relation(fields: [organizationId], references: [id])
+  assignments  TimeTrackingPolicyAssignments[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([organizationId])
+}
+
+// Effective-dated employee → policy assignment (history is preserved; rows are
+// never overwritten). Resolution for date X = latest active row on X, else the
+// organization default policy, else none.
+model TimeTrackingPolicyAssignments {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String    @map("organization_id") @db.ObjectId
+  policyId       String    @map("policy_id") @db.ObjectId
+  employeeId     String    @map("employee_id") @db.ObjectId
+  effectiveFrom  DateTime  @map("effective_from")
+  effectiveTo    DateTime? @map("effective_to")
+
+  organization Organizations                   @relation(fields: [organizationId], references: [id])
+  policy       TimeTrackingPolicies           @relation(fields: [policyId], references: [id])
+  employee     OrganizationEmployees          @relation(fields: [employeeId], references: [id])
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([employeeId, effectiveFrom])
+  @@index([policyId])
+  @@index([organizationId])
 }
 
 model ShiftPolicies {

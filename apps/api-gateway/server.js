@@ -78,6 +78,8 @@ import registerNoticePeriodPolicyRoutes from './routes/notice_period_policy.rout
 import registerAttendanceRoutes from './routes/attendance.routes.js';
 import registerAttendanceLogRoutes from './routes/attendance_logs.routes.js';
 import registerAttendanceRegularisationRoutes from './routes/attendanceRegularisation.routes.js';
+// Phase 1 — Time Tracking Policy foundation (new attendance flow).
+import registerTimeTrackingPolicyRoutes from './routes/timeTrackingPolicy.routes.js';
 import registerApprovalRoutes from './routes/approval.routes.js';
 import registerHierarchyRoutes from './routes/hierarchy.routes.js';
 import registerHealthRoutes from './routes/health.routes.js';
@@ -243,6 +245,9 @@ const detectServiceByPath = (c) => {
         // ATTENDANCE
         { service: "attendance", prefixes: ["/attendance", "/attendance-policies"] },
 
+        // TIME TRACKING POLICY (Phase 1 — new attendance foundation)
+        { service: "time_tracking_policy", prefixes: ["/time-tracking-policies"] },
+
         // FINANCE / SALARY
         { service: "finance", prefixes: ["/finance", "/salary"] },
 
@@ -382,6 +387,20 @@ app.use('/network-policies/*', authAdmin);
 app.use('/geo-fences', authAdmin);
 app.use('/geo-fences/*', authAdmin);
 
+// ---- Phase 1: Time Tracking Policy foundation ----
+// GET /time-tracking-policies/resolve is shared with the Employee Portal
+// (Phase 3C): read-only SELF resolution only — the employee-scope guard lives
+// in the route middleware, and the organization comes from the trusted
+// employee record (resolveTrustedOrganization). Every other method/endpoint
+// in this namespace (list/create/update/delete/assign/bulk/counts/allocation)
+// remains admin-only. Classifier pattern mirrors the /holidays/* registration.
+app.use('/time-tracking-policies/*', (c, next) => {
+    const path = new URL(c.req.url).pathname;
+    return path === '/time-tracking-policies/resolve' && c.req.method === 'GET'
+        ? authAdminOrEmployee(c, next)
+        : authAdmin(c, next);
+});
+
 // ---- Phase 3D: holidays route authentication (endpoint-by-endpoint audit) ----
 // All /holidays endpoints are portal-facing; no public/background consumers.
 // NOTE: Hono '/holidays/*' also matches the bare '/holidays' path, so a single
@@ -455,6 +474,7 @@ registerPayGradeRoutes({ openapi: wrapService('pay_grade') });
 registerNoticePeriodPolicyRoutes({ openapi: wrapService('notice_period_policy') });
 registerAttendanceRoutes({ openapi: wrapService('attendance') });
 registerAttendanceLogRoutes({ openapi: wrapService('attendance_logs') });
+registerTimeTrackingPolicyRoutes({ openapi: wrapService('time_tracking_policy') });
 registerAttendanceRegularisationRoutes({ openapi: wrapService('attendance_regularisation') });
 registerApprovalRoutes({ openapi: wrapService('approval') });
 registerLeaveTypeRoutes({ openapi: wrapService('leave_type') });

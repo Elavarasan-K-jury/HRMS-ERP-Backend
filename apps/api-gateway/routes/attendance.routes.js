@@ -1,6 +1,89 @@
 import { z, ZodError } from 'zod';
 import { grpc } from '@jury-hrms/proto';
 import { attendanceClient } from '../grpc/attendance.client.js';
+import { resolveTrustedOrganization } from '../utils/organization_context.js';
+import { resolveClientIp } from '../utils/client_ip.js';
+import { prisma } from '@jury-hrms/db/client.js';
+
+/* ---------------------------------------------------------------------------
+ * Phase 1 — gRPC error → HTTP status mapping for punch routes.
+ * The attendance service's TTP gate throws PERMISSION_DENIED for every
+ * eligibility denial (no policy / no WEB source / webClockIn off / IP
+ * allowlist failures), which must surface as 403 — never a generic 500.
+ * INVALID_ARGUMENT → 400 (request validation), NOT_FOUND → 404.
+ * ------------------------------------------------------------------------- */
+const punchGrpcErrorResponse = (error, c) => {
+  if (error && error.code === grpc.status.PERMISSION_DENIED) {
+    return c.json(
+      { error: error.message || 'Forbidden by time tracking policy' },
+      403,
+    );
+  }
+  if (error && error.code === grpc.status.INVALID_ARGUMENT) {
+    return c.json({ error: error.message || 'Validation failed' }, 400);
+  }
+  if (error && error.code === grpc.status.NOT_FOUND) {
+    return c.json({ error: error.message || 'Not found' }, 404);
+  }
+  return null;
+};
+
+/* ---------------------------------------------------------------------------
+ * Phase 4A′ — trusted identity for employee-facing attendance routes.
+ *   Employee tokens: identity is ALWAYS c.get('employeeId'); a body/query
+ *     employee_id can never override it (mirrors resolveViewGuard in
+ *     timeTrackingPolicy.routes.js). A mismatching requested id is rejected
+ *     (403), never silently coerced.
+ *   Admin tokens: organization-scoped read/write on a target employee that is
+ *     verified to belong to the trusted organization before anything is
+ *     forwarded downstream.
+ * resolveTrustedOrganization also rejects missing/deleted employee principals
+ * (403), so an incomplete authenticated context never reaches the service.
+ * The downstream gRPC contracts have no organization_id field; org isolation
+ * is enforced here (target employee proven in-org) and again in the service,
+ * which derives organizationId from the employee's own record.
+ * ------------------------------------------------------------------------- */
+const resolveAttendanceIdentity = async (c, requestedEmployeeId) => {
+  const orgCtx = await resolveTrustedOrganization(c);
+  if (!orgCtx.ok) return orgCtx;
+
+  if (orgCtx.principal === 'employee') {
+    if (requestedEmployeeId && requestedEmployeeId !== c.get('employeeId')) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Forbidden: employees may only access their own attendance',
+      };
+    }
+    return {
+      ok: true,
+      organizationId: orgCtx.organizationId,
+      employeeId: c.get('employeeId'),
+    };
+  }
+
+  // Admin principal: the target employee must exist inside the trusted org.
+  const target = await prisma.organizationEmployees.findFirst({
+    where: {
+      id: requestedEmployeeId,
+      organizationId: orgCtx.organizationId,
+      deletedAt: null,
+    },
+    select: { id: true },
+  });
+  if (!target) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Forbidden: employee not found in your organization',
+    };
+  }
+  return {
+    ok: true,
+    organizationId: orgCtx.organizationId,
+    employeeId: requestedEmployeeId,
+  };
+};
 
 export default function registerAttendanceRoutes({ openapi }) {
   /* ---------------------------
@@ -213,11 +296,37 @@ export default function registerAttendanceRoutes({ openapi }) {
           },
         },
         400: { description: 'Validation / policy error' },
+        403: { description: 'Time tracking policy denied the punch' },
       },
     },
     async (c) => {
       try {
         const body = checkInSchema.parse(await c.req.json());
+
+        // Phase 4A′: clock-in is employee-self-only (no supported admin
+        // punch-on-behalf workflow exists — all portal clock-in components
+        // run under employee tokens). Identity always comes from the token.
+        if (c.get('tokenScope') !== 'employee') {
+          return c.json(
+            { error: 'Forbidden: clock-in is available to authenticated employees only' },
+            403,
+          );
+        }
+        const identity = await resolveAttendanceIdentity(c, body.employee_id);
+        if (!identity.ok) {
+          return c.json({ error: identity.error }, identity.status);
+        }
+        body.employee_id = identity.employeeId;
+
+        // Phase 1 — server-controlled client IP (anti-spoof). Any
+        // client-supplied ip_address is DISCARDED and replaced with the
+        // gateway-resolved transport address (Phase 3A resolveClientIp:
+        // socket peer; forwarded headers are consulted only when
+        // TRUSTED_PROXY_HOPS explicitly configures a trusted proxy chain).
+        // The attendance service enforces the TTP IP allowlist against this
+        // value, so an external client can never override it via the body
+        // or via an untrusted X-Forwarded-For / X-Real-IP header.
+        body.ip_address = resolveClientIp(c) ?? '';
 
         const resp = await new Promise((resolve, reject) => {
           attendanceClient.CheckIn(body, (err, res) => {
@@ -240,6 +349,9 @@ export default function registerAttendanceRoutes({ openapi }) {
             400,
           );
         }
+
+        const mapped = punchGrpcErrorResponse(error, c);
+        if (mapped) return mapped;
 
         return c.json(
           { error: error.message || 'Internal server error' },
@@ -343,11 +455,29 @@ export default function registerAttendanceRoutes({ openapi }) {
           },
         },
         400: { description: 'Validation / policy error' },
+        403: { description: 'Time tracking policy denied the punch' },
       },
     },
     async (c) => {
       try {
         const body = checkOutSchema.parse(await c.req.json());
+
+        // Phase 4A′: employee-self-only, token-derived identity (same as check-in).
+        if (c.get('tokenScope') !== 'employee') {
+          return c.json(
+            { error: 'Forbidden: clock-out is available to authenticated employees only' },
+            403,
+          );
+        }
+        const identity = await resolveAttendanceIdentity(c, body.employee_id);
+        if (!identity.ok) {
+          return c.json({ error: identity.error }, identity.status);
+        }
+        body.employee_id = identity.employeeId;
+
+        // Phase 1 — same server-controlled client IP stamping as check-in
+        // (clock-out is governed by the identical TTP IP allowlist gate).
+        body.ip_address = resolveClientIp(c) ?? '';
 
         const resp = await new Promise((resolve, reject) => {
           attendanceClient.CheckOut(body, (err, res) => {
@@ -370,6 +500,9 @@ export default function registerAttendanceRoutes({ openapi }) {
             400,
           );
         }
+
+        const mapped = punchGrpcErrorResponse(error, c);
+        if (mapped) return mapped;
 
         return c.json(
           { error: error.message || 'Internal server error' },
@@ -405,12 +538,50 @@ export default function registerAttendanceRoutes({ openapi }) {
           },
         },
         400: { description: 'Validation error' },
+        403: { description: 'Target employee not in the trusted organization' },
         409: { description: 'Attendance already exists for this date' },
       },
     },
     async (c) => {
       try {
         const body = createAttendanceSchema.parse(await c.req.json());
+
+        // Phase 4A′.1 — manual creation is an organization-admin workflow
+        // (server.js already classifies POST /attendance as authAdmin; that
+        // check rejects employee tokens with 403 'Invalid token scope').
+        // Re-assert the principal here so a future auth-wiring change can
+        // never expose an unscoped write.
+        if (!c.get('adminId')) {
+          return c.json(
+            {
+              error:
+                'Forbidden: manual attendance creation requires an organization administrator',
+            },
+            403,
+          );
+        }
+
+        // The body's organization_id participates in trusted-context
+        // VERIFICATION: it is fed into the same context channel the Phase 3D
+        // resolver reads, so resolveTrustedOrganization applies its usual
+        // rules — every well-formed context value (body, headers, query) must
+        // be one of the admin's own memberships or the request is rejected
+        // 403 BEFORE any query/mutation. The body value is a verified hint,
+        // never client-authoritative.
+        c.set('organizationId', body.organization_id);
+
+        // Target employee must exist inside the trusted organization
+        // (same Phase 4A′ helper used by list/recompute). A forged employee
+        // id pointing at another organization's employee is rejected 403.
+        const identity = await resolveAttendanceIdentity(c, body.employee_id);
+        if (!identity.ok) {
+          return c.json({ error: identity.error }, identity.status);
+        }
+
+        // Trusted, membership-verified values overwrite anything the client
+        // sent — the downstream write can only ever see the org proven above.
+        body.organization_id = identity.organizationId;
+        body.employee_id = identity.employeeId;
 
         const resp = await new Promise((resolve, reject) => {
           attendanceClient.CreateAttendance(body, (err, res) => {
@@ -438,6 +609,16 @@ export default function registerAttendanceRoutes({ openapi }) {
           return c.json(
             { error: error.message || 'Attendance already exists for this date' },
             409,
+          );
+        }
+
+        // Phase 4A′.1: downstream organization/employee mismatch refusal
+        // (defense-in-depth in the attendance service) surfaces as 403, never
+        // as an opaque 500.
+        if (error.code === grpc.status.PERMISSION_DENIED) {
+          return c.json(
+            { error: error.message || 'Forbidden' },
+            403,
           );
         }
 
@@ -480,6 +661,14 @@ export default function registerAttendanceRoutes({ openapi }) {
     async (c) => {
       try {
         const body = recomputeSchema.parse(await c.req.json());
+
+        // Phase 4A′: employee tokens may only recompute their own attendance;
+        // admin tokens are scoped to a target employee inside the trusted org.
+        const identity = await resolveAttendanceIdentity(c, body.employee_id);
+        if (!identity.ok) {
+          return c.json({ error: identity.error }, identity.status);
+        }
+        body.employee_id = identity.employeeId;
 
         const resp = await new Promise((resolve, reject) => {
           attendanceClient.RecomputeAttendance(body, (err, res) => {
@@ -538,10 +727,18 @@ export default function registerAttendanceRoutes({ openapi }) {
       try {
         const query = c.req.valid('query');
 
+        // Phase 4A′: employee tokens are locked to their own records (the
+        // employee_id query param can never expand scope); admin tokens are
+        // scoped to a target employee inside the trusted organization.
+        const identity = await resolveAttendanceIdentity(c, query.employee_id);
+        if (!identity.ok) {
+          return c.json({ error: identity.error }, identity.status);
+        }
+
         const resp = await new Promise((resolve, reject) => {
           attendanceClient.ListAttendance(
             {
-              employee_id: query.employee_id,
+              employee_id: identity.employeeId,
               month: query.month,
             },
             (err, res) => {
