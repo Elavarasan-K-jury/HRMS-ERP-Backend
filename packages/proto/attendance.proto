@@ -46,7 +46,10 @@ message CheckInRequest {
   string ip_address = 2;
   double latitude = 3;
   double longitude = 4;
-  string source = 5; // MOBILE | WEB | BIOMETRIC
+  string source = 5; // WEB | BIO_METRIC | REMOTE
+  optional string device_id = 6;   // registered biometric device id
+  optional string device_name = 7; // device label for punch audit metadata
+  optional string punch_time = 8;  // ISO-8601 timestamp recorded by the device
 }
 
 message CheckOutRequest {
@@ -55,6 +58,9 @@ message CheckOutRequest {
   double latitude = 3;
   double longitude = 4;
   string source = 5;
+  optional string device_id = 6;
+  optional string device_name = 7;
+  optional string punch_time = 8;
 }
 
 message CreateAttendanceRequest {

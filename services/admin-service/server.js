@@ -1189,12 +1189,12 @@ const impl = {
             const { admin_id } = call.request;
             if (!admin_id) return cb({ code: grpc.status.INVALID_ARGUMENT, message: 'admin_id is required' });
 
-            const admin = await prisma.admins.findFirst({ where: { id: admin_id, deletedAt: null } });
+            const admin = await prisma.admins.findFirst({ where: { id: admin_id, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] } });
             if (!admin) return cb({ code: grpc.status.NOT_FOUND, message: 'Admin not found' });
 
             // Super admin has all permissions — no need to query roles
             if (admin.isSuperAdmin) {
-                const allPerms = await prisma.adminPermission.findMany({ where: { deletedAt: null, isActive: true } });
+                const allPerms = await prisma.adminPermission.findMany({ where: { OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }], isActive: true } });
                 return cb(null, {
                     success: true, message: 'Permissions resolved',
                     permission_keys: allPerms.map(p => p.key),
@@ -1204,10 +1204,10 @@ const impl = {
 
             // Resolve via role assignments
             const assignments = await prisma.adminRoleAssignments.findMany({
-                where: { adminId: admin_id, deletedAt: null },
+                where: { adminId: admin_id, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
                 include: {
                     role: {
-                        include: { permissions: { where: { deletedAt: null }, include: { permission: true } } },
+                        include: { permissions: { where: { OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] }, include: { permission: true } } },
                     },
                 },
             });
@@ -1216,7 +1216,7 @@ const impl = {
             for (const a of assignments) {
                 if (a.role?.isActive && !a.role.deletedAt) {
                     for (const rp of a.role.permissions) {
-                        if (rp.permission?.isActive && !rp.permission.deletedAt) {
+                        if (rp.permission?.isActive && (rp.permission.deletedAt === null || rp.permission.deletedAt === undefined)) {
                             keys.add(rp.permission.key);
                         }
                     }

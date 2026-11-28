@@ -78,6 +78,7 @@ import registerNoticePeriodPolicyRoutes from './routes/notice_period_policy.rout
 import registerAttendanceRoutes from './routes/attendance.routes.js';
 import registerAttendanceLogRoutes from './routes/attendance_logs.routes.js';
 import registerAttendanceRegularisationRoutes from './routes/attendanceRegularisation.routes.js';
+import registerCompOffRoutes from './routes/compOff.routes.js';
 // Phase 1 — Time Tracking Policy foundation (new attendance flow).
 import registerTimeTrackingPolicyRoutes from './routes/timeTrackingPolicy.routes.js';
 import registerApprovalRoutes from './routes/approval.routes.js';
@@ -355,6 +356,8 @@ app.use('/expense-policies/*', authAdmin);
 // admin portal reviews/manages via regularisation UI + requirePermission).
 app.use('/attendance/regularise/bulk', authAdmin);
 app.use('/attendance/regularise/*', authAdminOrEmployee);
+// Comp-off: employee requests + admin/manager view
+app.use('/comp-off/*', authAdminOrEmployee);
 app.use('/employee-documents/my/*', authEmployee);
 app.use('/employee-documents/*', authAdmin);
 app.use('/employee-profile/my/*', authEmployee);
@@ -367,6 +370,12 @@ app.use('/file/*', authAdmin);
 // All /attendance* endpoints are portal-facing (Employee Portal + Admin Portal
 // stores); no device/import/background/internal HTTP consumers exist.
 // Dual-scope (employee + admin portal callers):
+// Biometric provisioning is admin-only; the device punch endpoint is
+// device-key authenticated inside attendance.routes.js (no JWT). The manual
+// console punch uses the normal JWT (employee self / admin on behalf).
+app.use('/attendance/biometric/manual-punch', authAdminOrEmployee);
+app.use('/attendance/biometric/devices', authAdmin);
+app.use('/attendance/biometric/devices/*', authAdmin);
 app.use('/attendance/check-in', authAdminOrEmployee);
 app.use('/attendance/check-out', authAdminOrEmployee);
 app.use('/attendance/recompute', authAdminOrEmployee);
@@ -379,7 +388,10 @@ app.use('/attendance', (c, next) =>
 app.use('/attendance/organization-monthly', authAdmin);
 app.use('/attendance/report', authAdmin);
 app.use('/attendance/report/*', authAdmin);
-app.use('/attendance/logs', authAdmin);
+// Raw punch history is read by BOTH portals: the employee portal shows the
+// clock-in/out timeline for the logged-in employee (self scope enforced in
+// attendance_logs.routes.js), the admin portal uses it for audit views.
+app.use('/attendance/logs', authAdminOrEmployee);
 app.use('/attendance-policies', authAdmin);
 app.use('/attendance-policies/*', authAdmin);
 app.use('/network-policies', authAdmin);
@@ -476,6 +488,7 @@ registerAttendanceRoutes({ openapi: wrapService('attendance') });
 registerAttendanceLogRoutes({ openapi: wrapService('attendance_logs') });
 registerTimeTrackingPolicyRoutes({ openapi: wrapService('time_tracking_policy') });
 registerAttendanceRegularisationRoutes({ openapi: wrapService('attendance_regularisation') });
+registerCompOffRoutes({ openapi: wrapService('comp_off') });
 registerApprovalRoutes({ openapi: wrapService('approval') });
 registerLeaveTypeRoutes({ openapi: wrapService('leave_type') });
 registerLeaveRequestRoutes({ openapi: wrapService('leave_request') });

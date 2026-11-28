@@ -187,16 +187,34 @@ const impl = {
                 return cb({ code: grpc.status.NOT_FOUND, message: 'No attendance record found for this employee on this date' });
             }
 
-            // Check for duplicate pending request on same attendance
-            const existing = await prisma.attendanceRegularisation.findFirst({
+            // Duplicate rule: one pending request per distinct time pair on the
+            // same attendance. Several punch sessions on one day are valid
+            // separate adjustment rows, so only an identical pending pair is
+            // rejected (a plain re-submit / double-tap stays idempotent).
+            const pendingRows = await prisma.attendanceRegularisation.findMany({
                 where: {
                     attendanceId: attendance.id,
                     status: 'PENDING',
                     deletedAt: null,
                 },
+                select: { type: true, requestedInTime: true, requestedOutTime: true },
             });
-            if (existing) {
-                return cb({ code: grpc.status.ALREADY_EXISTS, message: 'A pending regularisation already exists for this date' });
+            const requestedIn = parseDate(requested_in_time);
+            const requestedOut = parseDate(requested_out_time);
+            const duplicate = pendingRows.some((row) => {
+                if (row.type !== type) return false;
+                if (!requestedIn && !requestedOut) {
+                    return !row.requestedInTime && !row.requestedOutTime;
+                }
+                return Boolean(
+                    requestedIn && row.requestedInTime &&
+                    requestedOut && row.requestedOutTime &&
+                    requestedIn.getTime() === new Date(row.requestedInTime).getTime() &&
+                    requestedOut.getTime() === new Date(row.requestedOutTime).getTime()
+                );
+            });
+            if (duplicate) {
+                return cb({ code: grpc.status.ALREADY_EXISTS, message: 'An identical pending regularisation already exists for this time entry' });
             }
 
             // Create the regularisation record

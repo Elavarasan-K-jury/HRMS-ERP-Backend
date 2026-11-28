@@ -97,8 +97,10 @@ model Organizations {
   createdAt                     DateTime                        @map("created_at")
   updatedAt                     DateTime                        @map("updated_at")
   deletedAt                     DateTime?                       @map("deleted_at")
-  attendance                    Attendance[]
-  departments                   OrganizationDepartments[]
+   attendance                    Attendance[]
+  compOffRequests               CompOffRequest[]
+   biometricDevices              BiometricDevice[]
+   departments                   OrganizationDepartments[]
   designations                  OrganizationDesignations[]
   employees                     OrganizationEmployees[]
   employeeNumberSeries          EmployeeNumberSeries[]
@@ -582,6 +584,7 @@ model OrganizationEmployees {
    EmployeeShiftAssignment EmployeeShiftAssignment[]
    weeklyOffAssignments    EmployeeWeeklyOffAssignment[]
   regularisations         AttendanceRegularisation[]
+  compOffRequests         CompOffRequest[]
   leaveRequests           LeaveRequests[]
   workrequests            WorkdayRequests[]
   loginLogs               LoginLogs[]
@@ -691,6 +694,8 @@ model Attendance {
   isHoliday Boolean          @default(false) @map("is_holiday")
   requests  Json?
   notes     String?
+  autoClosed       Boolean   @default(false) @map("auto_closed")
+  missingClockOut  Boolean   @default(false) @map("missing_clock_out")
   createdAt DateTime         @default(now()) @map("created_at")
   updatedAt DateTime         @updatedAt @map("updated_at")
   deletedAt DateTime?        @map("deleted_at")
@@ -740,10 +745,32 @@ model AttendanceLogs {
   ipAddress    String?
   geoLocation  Json?
   source       String?
+  metadata     Json?
   createdAt    DateTime   @default(now()) @map("created_at")
   updatedAt    DateTime   @updatedAt @map("updated_at")
   deletedAt    DateTime?  @map("deleted_at")
   attendance   Attendance @relation(fields: [attendanceId], references: [id])
+}
+
+/// A registered biometric punch device. Devices authenticate with a per-device
+/// API key; only a salted hash is stored. Punch eligibility itself is governed
+/// by the Time Tracking Policy BIO_METRIC source.
+model BiometricDevice {
+  id             String        @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String        @map("organization_id") @db.ObjectId
+  deviceId       String        @map("device_id")
+  name           String
+  apiKeySalt     String        @map("api_key_salt")
+  apiKeyHash     String        @map("api_key_hash")
+  isActive       Boolean       @default(true) @map("is_active")
+  lastSeenAt     DateTime?     @map("last_seen_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+  deletedAt      DateTime?     @map("deleted_at")
+  organization   Organizations @relation(fields: [organizationId], references: [id])
+
+  @@unique([deviceId])
+  @@index([organizationId])
 }
 
 enum ShiftType {
@@ -801,6 +828,29 @@ model AttendanceRegularisation {
   organization Organizations       @relation(fields: [organizationId], references: [id])
 }
 
+model CompOffRequest {
+  id                 String               @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId     String               @map("organization_id") @db.ObjectId
+  employeeId         String               @map("employee_id") @db.ObjectId
+  workedDate         DateTime             @map("worked_date") @db.Date
+  requestedDate      DateTime?            @map("requested_date") @db.Date
+  days               Float                @default(1)
+  reason             String
+  status             RegularisationStatus @default(PENDING)
+  approvalInstanceId String?              @map("approval_instance_id") @db.ObjectId
+  expiresAt          DateTime?            @map("expires_at")
+  createdBy          String               @map("created_by") @db.ObjectId
+  createdAt          DateTime             @default(now()) @map("created_at")
+  updatedAt          DateTime             @updatedAt @map("updated_at")
+  deletedAt          DateTime?            @map("deleted_at")
+
+  employee     OrganizationEmployees @relation(fields: [employeeId], references: [id])
+  organization Organizations         @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId, employeeId, status])
+  @@index([approvalInstanceId])
+}
+
 model ApprovalFlows {
   id                String               @id @default(auto()) @map("_id") @db.ObjectId
   organizationId    String               @map("organization_id") @db.ObjectId
@@ -835,6 +885,7 @@ enum EntityType {
   REGULARISATION
   WORKDAY
   EXIT
+  COMP_OFF
 }
 
 model ApprovalInstance {

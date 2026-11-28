@@ -1,4 +1,5 @@
 import { z, ZodError } from 'zod';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { grpc } from '@jury-hrms/proto';
 import { attendanceClient } from '../grpc/attendance.client.js';
 import { resolveTrustedOrganization } from '../utils/organization_context.js';
@@ -27,6 +28,73 @@ const punchGrpcErrorResponse = (error, c) => {
   }
   return null;
 };
+
+/* ---------------------------------------------------------------------------
+ * Biometric device credentials.
+ *
+ * Devices are provisioned by an org admin and authenticate with a per-device
+ * API key sent as `x-device-id` + `x-device-key`. Only a salted SHA-256 hash is
+ * stored; the plaintext key is returned exactly once at creation/rotation.
+ * The key authenticates the DEVICE only — punch eligibility is still decided
+ * by the attendance service's TTP BIO_METRIC gate.
+ * ------------------------------------------------------------------------- */
+const DEVICE_KEY_PREFIX = 'bdk_';
+
+const hashDeviceKey = (key, salt) =>
+    createHash('sha256').update(`${salt}:${key}`).digest('hex');
+
+function deviceKeyMatches(key, device) {
+    if (typeof key !== 'string' || !device?.apiKeySalt || !device?.apiKeyHash) {
+        return false;
+    }
+    const supplied = Buffer.from(hashDeviceKey(key, device.apiKeySalt), 'hex');
+    const stored = Buffer.from(device.apiKeyHash, 'hex');
+    return supplied.length === stored.length && timingSafeEqual(supplied, stored);
+}
+
+const publicDevice = (device) => ({
+    id: device.id,
+    device_id: device.deviceId,
+    name: device.name,
+    is_active: device.isActive,
+    last_seen_at: device.lastSeenAt,
+    created_at: device.createdAt,
+});
+
+/** Shared bridge to the existing punch RPCs. The source is always BIO_METRIC;
+ *  all status/metrics/idempotency logic stays in the attendance service. */
+function callBiometricPunchRpc({ employeeId, punchType, punchTime, deviceId, deviceName, ipAddress }) {
+    const punch = {
+        employee_id: employeeId,
+        ip_address: ipAddress ?? '',
+        source: 'BIO_METRIC',
+        device_id: deviceId,
+        device_name: deviceName,
+        ...(punchTime !== undefined && punchTime !== null && punchTime !== ""
+          ? { punch_time: String(punchTime) }
+          : {}),
+    };
+    const isCheckIn = punchType === 'CHECK_IN' || punchType === 'IN';
+    return new Promise((resolve, reject) => {
+        const rpc = isCheckIn ? attendanceClient.CheckIn : attendanceClient.CheckOut;
+        rpc(punch, (err, res) => (err ? reject(err) : resolve(res)));
+    });
+}
+
+async function authenticateBiometricDevice(c) {
+    const deviceId = c.req.header('x-device-id');
+    const apiKey = c.req.header('x-device-key');
+    if (!deviceId || !apiKey) {
+        return { ok: false, status: 401, error: 'Missing biometric device credentials' };
+    }
+    const device = await prisma.biometricDevice.findFirst({
+        where: { deviceId: deviceId.trim(), deletedAt: null },
+    });
+    if (!device || !device.isActive || !deviceKeyMatches(apiKey.trim(), device)) {
+        return { ok: false, status: 401, error: 'Invalid biometric device credentials' };
+    }
+    return { ok: true, device };
+}
 
 /* ---------------------------------------------------------------------------
  * Phase 4A′ — trusted identity for employee-facing attendance routes.
@@ -101,6 +169,41 @@ export default function registerAttendanceRoutes({ openapi }) {
     .strict();
 
   const checkOutSchema = checkInSchema; // same fields
+
+  /* Biometric device punch + provisioning schemas. The organization for
+     provisioning is resolved from x-org-id (never from the request body). */
+  const punchTypeSchema = z.enum(['CHECK_IN', 'CHECK_OUT', 'IN', 'OUT']);
+  const biometricPunchSchema = z
+    .object({
+      employee_code: z.string().trim().min(1).optional(),
+      employee_id: z.string().regex(/^[0-9a-fA-F]{24}$/).optional(),
+      punch_type: punchTypeSchema.optional(),
+      punch_time: z.union([z.string(), z.number()]).optional(),
+      // camelCase aliases for device integrations that do not use snake_case
+      employeeCode: z.string().trim().min(1).optional(),
+      employeeId: z.string().regex(/^[0-9a-fA-F]{24}$/).optional(),
+      punchType: punchTypeSchema.optional(),
+      punchTime: z.union([z.string(), z.number()]).optional(),
+    })
+    .strict();
+
+  /** Biometric punch triggered from the admin/employee console (no physical
+   *  device key): the caller is authenticated by its normal JWT and the punch
+   *  is recorded with source BIO_METRIC and a MANUAL_CONSOLE device label. */
+  const biometricManualPunchSchema = z
+    .object({
+      employee_id: z.string().regex(/^[0-9a-fA-F]{24}$/).optional(),
+      punch_type: punchTypeSchema,
+      punch_time: z.union([z.string(), z.number()]).optional(),
+    })
+    .strict();
+
+  const biometricDeviceCreateSchema = z
+    .object({
+      name: z.string().trim().min(1).max(120),
+      device_id: z.string().trim().min(1).max(120),
+    })
+    .strict();
 
   const recomputeSchema = z
     .object({
@@ -508,6 +611,338 @@ export default function registerAttendanceRoutes({ openapi }) {
           { error: error.message || 'Internal server error' },
           500,
         );
+      }
+    },
+  );
+
+  /* ============================================================
+     BIOMETRIC PUNCH (device-authenticated, no employee JWT)
+     POST /attendance/biometric/punch
+       headers: x-device-id, x-device-key
+       body: { employee_code | employee_id, punch_type, punch_time? }
+     Eligibility is enforced downstream by the TTP BIO_METRIC source gate.
+  ============================================================ */
+  openapi(
+    {
+      method: 'post',
+      path: '/attendance/biometric/punch',
+      tags: ['Attendance'],
+      summary: 'Biometric check-in/out from a registered device',
+      request: {
+        body: {
+          content: { 'application/json': { schema: biometricPunchSchema } },
+        },
+      },
+      responses: {
+        200: { description: 'Punch recorded (or idempotent no-op)' },
+        400: { description: 'Validation failed' },
+        401: { description: 'Invalid device credentials' },
+        403: { description: 'Time tracking policy denied the punch' },
+        404: { description: 'Employee or open session not found' },
+      },
+    },
+    async (c) => {
+      try {
+        const raw = biometricPunchSchema.parse(await c.req.json());
+        const body = {
+          employee_code: raw.employee_code ?? raw.employeeCode,
+          employee_id: raw.employee_id ?? raw.employeeId,
+          punch_type: raw.punch_type ?? raw.punchType,
+          punch_time: raw.punch_time ?? raw.punchTime,
+        };
+        if (!body.employee_code && !body.employee_id) {
+          return c.json(
+            { error: 'employee_code or employee_id is required' },
+            400,
+          );
+        }
+        if (!body.punch_type) {
+          return c.json({ error: 'punch_type is required' }, 400);
+        }
+
+        const auth = await authenticateBiometricDevice(c);
+        if (!auth.ok) {
+          return c.json({ error: auth.error }, auth.status);
+        }
+        const device = auth.device;
+
+        // Employee resolution is ALWAYS scoped to the device's own
+        // organization — a device can never punch for a foreign tenant.
+        const employees = await prisma.organizationEmployees.findMany({
+          where: {
+            organizationId: device.organizationId,
+            deletedAt: null,
+            ...(body.employee_id
+              ? { id: body.employee_id }
+              : { employeeCode: body.employee_code }),
+          },
+          select: { id: true },
+          take: 2,
+        });
+        if (employees.length === 0) {
+          return c.json(
+            { error: 'Employee not found in this device organization' },
+            404,
+          );
+        }
+        if (employees.length > 1) {
+          return c.json(
+            { error: 'employee_code is ambiguous in this organization' },
+            409,
+          );
+        }
+
+        const resp = await callBiometricPunchRpc({
+          employeeId: employees[0].id,
+          punchType: body.punch_type,
+          punchTime: body.punch_time,
+          deviceId: device.deviceId,
+          deviceName: device.name,
+          ipAddress: resolveClientIp(c),
+        });
+
+        // lastSeenAt is telemetry only: never fail an otherwise valid punch.
+        try {
+          await prisma.biometricDevice.update({
+            where: { id: device.id },
+            data: { lastSeenAt: new Date() },
+          });
+        } catch (err) {
+          console.error('[biometric-punch] lastSeenAt update failed', err);
+        }
+
+        return c.json(resp, 200);
+      } catch (error) {
+        if (error instanceof ZodError) {
+          return c.json(
+            {
+              error: 'Validation failed',
+              details: error.errors.map((e) => ({
+                field: e.path.join('.'),
+                message: e.message,
+              })),
+            },
+            400,
+          );
+        }
+        const mapped = punchGrpcErrorResponse(error, c);
+        if (mapped) return mapped;
+        return c.json(
+          { error: error.message || 'Internal server error' },
+          500,
+        );
+      }
+    },
+  );
+
+  /* ============================================================
+     MANUAL BIOMETRIC PUNCH (JWT authenticated console action)
+     POST /attendance/biometric/manual-punch
+       body: { employee_id?, punch_type, punch_time? }
+     Employees may only punch themselves; admins may punch an employee
+     verified inside their trusted organization.
+  ============================================================ */
+  openapi(
+    {
+      method: 'post',
+      path: '/attendance/biometric/manual-punch',
+      tags: ['Attendance'],
+      summary: 'Record a biometric punch from the console (no physical device)',
+      request: {
+        body: {
+          content: { 'application/json': { schema: biometricManualPunchSchema } },
+        },
+      },
+      responses: {
+        200: { description: 'Punch recorded (or idempotent no-op)' },
+        400: { description: 'Validation failed' },
+        403: { description: 'Forbidden / time tracking policy denied the punch' },
+        404: { description: 'Employee or open session not found' },
+      },
+    },
+    async (c) => {
+      try {
+        const body = biometricManualPunchSchema.parse(await c.req.json());
+        const org = await resolveTrustedOrganization(c);
+        if (!org.ok) return c.json({ error: org.error }, org.status);
+
+        // An admin must name the target employee; otherwise the org-scoped
+        // lookup could resolve an arbitrary first employee in the organization.
+        if (c.get('tokenScope') !== 'employee' && !body.employee_id) {
+          return c.json(
+            { error: 'employee_id is required for admin punches' },
+            400,
+          );
+        }
+        const identity = await resolveAttendanceIdentity(c, body.employee_id);
+        if (!identity.ok) {
+          return c.json({ error: identity.error }, identity.status);
+        }
+
+        const resp = await callBiometricPunchRpc({
+          employeeId: identity.employeeId,
+          punchType: body.punch_type,
+          punchTime: body.punch_time,
+          deviceId: 'MANUAL_CONSOLE',
+          deviceName: 'Manual Biometric Console',
+          ipAddress: resolveClientIp(c),
+        });
+        return c.json(resp, 200);
+      } catch (error) {
+        if (error instanceof ZodError) {
+          return c.json(
+            {
+              error: 'Validation failed',
+              details: error.errors.map((e) => ({
+                field: e.path.join('.'),
+                message: e.message,
+              })),
+            },
+            400,
+          );
+        }
+        const mapped = punchGrpcErrorResponse(error, c);
+        if (mapped) return mapped;
+        return c.json({ error: error.message || 'Internal server error' }, 500);
+      }
+    },
+  );
+
+  /* ============================================================
+     BIOMETRIC DEVICE PROVISIONING (org admin, JWT protected)
+  ============================================================ */
+  openapi(
+    {
+      method: 'post',
+      path: '/attendance/biometric/devices',
+      tags: ['Attendance'],
+      summary: 'Register a biometric device (returns API key once)',
+      request: {
+        body: {
+          content: { 'application/json': { schema: biometricDeviceCreateSchema } },
+        },
+      },
+      responses: { 201: { description: 'Device registered' }, 400: {}, 403: {}, 409: {} },
+    },
+    async (c) => {
+      try {
+        const body = biometricDeviceCreateSchema.parse(await c.req.json());
+        const org = await resolveTrustedOrganization(c);
+        if (!org.ok) return c.json({ error: org.error }, org.status);
+
+        const apiKey = DEVICE_KEY_PREFIX + randomBytes(24).toString('hex');
+        const salt = randomBytes(16).toString('hex');
+        const device = await prisma.biometricDevice.create({
+          data: {
+            organizationId: org.organizationId,
+            deviceId: body.device_id,
+            name: body.name,
+            apiKeySalt: salt,
+            apiKeyHash: hashDeviceKey(apiKey, salt),
+            deletedAt: null,
+          },
+        });
+        return c.json({ device: publicDevice(device), api_key: apiKey }, 201);
+      } catch (error) {
+        if (error instanceof ZodError) {
+          return c.json({ error: 'Validation failed', details: error.errors }, 400);
+        }
+        if (error?.code === 'P2002') {
+          return c.json({ error: 'device_id is already registered' }, 409);
+        }
+        return c.json({ error: error.message || 'Internal server error' }, 500);
+      }
+    },
+  );
+
+  openapi(
+    {
+      method: 'get',
+      path: '/attendance/biometric/devices',
+      tags: ['Attendance'],
+      summary: 'List biometric devices of the organization',
+      responses: { 200: { description: 'Device list' }, 403: {} },
+    },
+    async (c) => {
+      try {
+        const org = await resolveTrustedOrganization(c);
+        if (!org.ok) return c.json({ error: org.error }, org.status);
+        const devices = await prisma.biometricDevice.findMany({
+          where: { organizationId: org.organizationId, deletedAt: null },
+          orderBy: { createdAt: 'desc' },
+        });
+        return c.json({ devices: devices.map(publicDevice) }, 200);
+      } catch (error) {
+        return c.json({ error: error.message || 'Internal server error' }, 500);
+      }
+    },
+  );
+
+  openapi(
+    {
+      method: 'post',
+      path: '/attendance/biometric/devices/{id}/rotate',
+      tags: ['Attendance'],
+      summary: 'Rotate a biometric device API key (also reactivates the device)',
+      request: {
+        params: z.object({ id: z.string().regex(/^[0-9a-fA-F]{24}$/) }),
+      },
+      responses: { 200: { description: 'New API key returned once' }, 403: {}, 404: {} },
+    },
+    async (c) => {
+      try {
+        const org = await resolveTrustedOrganization(c);
+        if (!org.ok) return c.json({ error: org.error }, org.status);
+        const id = c.req.param('id');
+        const existing = await prisma.biometricDevice.findFirst({
+          where: { id, organizationId: org.organizationId, deletedAt: null },
+        });
+        if (!existing) return c.json({ error: 'Device not found' }, 404);
+
+        const apiKey = DEVICE_KEY_PREFIX + randomBytes(24).toString('hex');
+        const salt = randomBytes(16).toString('hex');
+        const device = await prisma.biometricDevice.update({
+          where: { id },
+          data: {
+            apiKeySalt: salt,
+            apiKeyHash: hashDeviceKey(apiKey, salt),
+            isActive: true,
+          },
+        });
+        return c.json({ device: publicDevice(device), api_key: apiKey }, 200);
+      } catch (error) {
+        return c.json({ error: error.message || 'Internal server error' }, 500);
+      }
+    },
+  );
+
+  openapi(
+    {
+      method: 'post',
+      path: '/attendance/biometric/devices/{id}/revoke',
+      tags: ['Attendance'],
+      summary: 'Revoke a biometric device (its key stops working immediately)',
+      request: {
+        params: z.object({ id: z.string().regex(/^[0-9a-fA-F]{24}$/) }),
+      },
+      responses: { 200: { description: 'Device revoked' }, 403: {}, 404: {} },
+    },
+    async (c) => {
+      try {
+        const org = await resolveTrustedOrganization(c);
+        if (!org.ok) return c.json({ error: org.error }, org.status);
+        const id = c.req.param('id');
+        const existing = await prisma.biometricDevice.findFirst({
+          where: { id, organizationId: org.organizationId, deletedAt: null },
+        });
+        if (!existing) return c.json({ error: 'Device not found' }, 404);
+        const device = await prisma.biometricDevice.update({
+          where: { id },
+          data: { isActive: false },
+        });
+        return c.json({ device: publicDevice(device) }, 200);
+      } catch (error) {
+        return c.json({ error: error.message || 'Internal server error' }, 500);
       }
     },
   );

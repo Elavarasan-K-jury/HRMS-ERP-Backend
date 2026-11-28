@@ -13,6 +13,13 @@ import { timeTrackingPolicyImpl } from "./timeTrackingPolicy.js";
 // (sources / webClockIn / web_config IP allowlist). Replaces the legacy
 // enforceNetworkPolicy + enforceGeoFence calls on the CheckIn/CheckOut path.
 import { enforceWebPunchPolicy } from "./webPunchPolicy.js";
+// Biometric punches: TTP BIO_METRIC source gate + device timestamp validation.
+import {
+  BIOMETRIC_SOURCE,
+  isBiometricSource,
+  resolveDevicePunchAt,
+  enforceBiometricPunchPolicy,
+} from "./biometricPunchPolicy.js";
 // Phase 2 — forgotten clock-out safety net (idempotent auto-close of open
 // sessions past their permitted duration; opt-in scheduling in main()).
 import { sweepMissingPunches } from "./missingPunchSweeper.js";
@@ -337,35 +344,54 @@ async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) 
     const checkIn = attendance.checkIn ? new Date(attendance.checkIn) : null;
     const checkOut = attendance.checkOut ? new Date(attendance.checkOut) : null;
 
-    let grossMinutes = 0;
-    if (checkIn) {
-      const endMs = checkOut ? checkOut.getTime() : Date.now();
-      grossMinutes = (endMs - checkIn.getTime()) / 60000;
-    }
-
-    let effectiveMinutes = 0;
-    let checkInTime = null;
     const attendanceLogs = await prisma.attendanceLogs.findMany({
       where: { deletedAt: null,
         attendanceId: attendance.id,
       },
       orderBy: { createdAt: "asc" },
     })
+
+    let grossMinutes = 0;
+    let effectiveMinutes = 0;
+    let openCheckInTime = null;
+    let firstRealPunchAt = null;
+    let lastRealPunchAt = null;
+
     for (const log of attendanceLogs) {
-      // Phase 2 — a SYSTEM_AUTO_CLOSE event is a rule-derived closure, never
-      // an employee punch: it must not create a worked-time session pair.
-      // Effective hours count only REAL punch sessions — e.g. a forgotten
-      // check-out after a measured lunch-out still counts the morning
-      // session, while a never-checked-out day contributes zero effective
-      // hours instead of inflating to the closure boundary.
-      if (log.source === "SYSTEM_AUTO_CLOSE") continue;
-      if (log.type == 'CHECK_IN') {
-        checkInTime = log.createdAt;
-      } else if (log.type == 'CHECK_OUT' && checkInTime) {
-        effectiveMinutes += ((log.createdAt - checkInTime) / 60000);
-        checkInTime = null;
+      // SYSTEM_AUTO_CLOSE is a rule-derived closure: keep it for gross span
+      // but do not count it as employee-worked effective time.
+      const isAutoClose = log.source === "SYSTEM_AUTO_CLOSE";
+      const at = log.createdAt ? new Date(log.createdAt) : null;
+      if (at && !isNaN(at.getTime()) && !isAutoClose) {
+        if (!firstRealPunchAt || at < firstRealPunchAt) firstRealPunchAt = at;
+        if (!lastRealPunchAt || at > lastRealPunchAt) lastRealPunchAt = at;
+      }
+
+      if (log.type === 'CHECK_IN') {
+        if (!isAutoClose) openCheckInTime = at;
+      } else if (log.type === 'CHECK_OUT' && openCheckInTime) {
+        const outAt = at || openCheckInTime;
+        if (!isAutoClose) {
+          effectiveMinutes += Math.max(0, (outAt - openCheckInTime) / 60000);
+        }
+        openCheckInTime = null;
       }
     }
+
+    const hasOpenSession = !!openCheckInTime;
+    if (firstRealPunchAt) {
+      const grossEnd = hasOpenSession ? new Date() : (checkOut ? new Date(checkOut) : lastRealPunchAt || new Date());
+      grossMinutes = Math.max(0, (grossEnd - firstRealPunchAt) / 60000);
+      if (hasOpenSession) {
+        effectiveMinutes += Math.max(0, (Date.now() - openCheckInTime.getTime()) / 60000);
+      }
+    } else if (checkIn) {
+      const endMs = checkOut ? new Date(checkOut).getTime() : Date.now();
+      grossMinutes = Math.max(0, (endMs - new Date(checkIn).getTime()) / 60000);
+    }
+
+    // Gross must always cover effective (breaks are inside gross span).
+    if (effectiveMinutes > grossMinutes) grossMinutes = effectiveMinutes;
     // =====================================================================
     // Phase 2 — Late-arrival METRIC is independent of any grace/penalty rule:
     // it records the raw minutes past the scheduled shift start. Semantics:
@@ -483,9 +509,12 @@ async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) 
   }
 }
 
+const IST_TZ = process.env.ATTENDANCE_BUSINESS_TIMEZONE || 'Asia/Kolkata';
+
 function formatDateTime(date) {
   if (!date) return '';
   return new Date(date).toLocaleString('en-IN', {
+    timeZone: IST_TZ,
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
@@ -497,6 +526,7 @@ function formatDateTime(date) {
 function formatDate(date) {
   if (!date) return '';
   return new Date(date).toLocaleString('en-IN', {
+    timeZone: IST_TZ,
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
@@ -544,6 +574,18 @@ function mapAttendanceToProto(att) {
   };
 }
 
+/** Raw punch metadata stored on biometric log rows for audit. Only the
+ *  biometric channel carries this; web punches keep their existing log shape. */
+function biometricLogMetadata({ source, device_id, device_name, punch_time }) {
+  if (!isBiometricSource(source)) return undefined;
+  return {
+    source: BIOMETRIC_SOURCE,
+    deviceId: device_id || null,
+    deviceName: device_name || null,
+    devicePunchAt: punch_time || null,
+  };
+}
+
 /* ===========================
    gRPC Implementation
 =========================== */
@@ -554,8 +596,16 @@ const impl = {
   // ----------------------
   CheckIn: async (call, callback) => {
     try {
-      const { employee_id, ip_address, latitude, longitude, source } =
-        call.request;
+      const {
+        employee_id,
+        ip_address,
+        latitude,
+        longitude,
+        source,
+        device_id,
+        device_name,
+        punch_time,
+      } = call.request;
 
       if (!employee_id || employee_id.length !== 24) {
         return callback({
@@ -575,22 +625,105 @@ const impl = {
         });
       }
 
-      // Phase 1 — TTP is the SOLE authority for WEB punch eligibility:
-      // resolves the effective Time Tracking Policy for (employee, trusted
-      // organization, work date) and enforces sources ∋ WEB, webClockIn and
-      // the web_config IP allowlist, failing closed on every error mode.
-      // The legacy enforceNetworkPolicy/enforceGeoFence calls that used to
-      // run here are removed (Phase 1), and the legacy AttendancePolicies
-      // status thresholds further below are removed too (Phase 2.1).
-      await enforceWebPunchPolicy({ employee, ipAddress: ip_address });
+      const biometric = isBiometricSource(source);
+      // proto-loader emits 0 for omitted numeric fields — never persist a
+      // fake {0,0} geo location for punch sources that carry no coordinates.
+      const hasGeo =
+        latitude !== null && longitude !== null && (latitude !== 0 || longitude !== 0);
+      // Device punches carry their own recorded timestamp; web punches use the
+      // server clock.
+      const punchAt = biometric
+        ? resolveDevicePunchAt(punch_time)
+        : new Date();
 
-      const now = new Date();
+      // TTP is the SOLE authority for punch eligibility. The WEB gate keeps its
+      // original ordering (deny before timezone/business-date resolution);
+      // biometric additionally needs the punch's business date to resolve the
+      // policy that was effective on the day the device recorded the punch.
+      if (!biometric) {
+        await enforceWebPunchPolicy({ employee, ipAddress: ip_address });
+      }
+
       // Phase 2 — business date = punch calendar date in the resolved
       // attendance timezone (employee location → org location → env → host).
       // Row storage keeps the server-local-midnight calendar-key convention.
       const tz = await resolveAttendanceTimezone(employee);
-      const punchKey = zonedKey(now, tz);
+      const punchKey = zonedKey(punchAt, tz);
       const today = businessDateInstant(punchKey);
+
+      if (biometric) {
+        await enforceBiometricPunchPolicy({ employee, businessDate: today });
+      }
+
+      // Auto-close stale open sessions from previous business days so only
+      // one open session exists per employee. Close at last real activity or
+      // shift end; never fabricate employee work time.
+      const staleOpen = await prisma.attendance.findMany({
+        where: {
+          deletedAt: null,
+          employeeId: employee_id,
+          checkIn: { not: null },
+          checkOut: null,
+          date: { lt: today },
+        },
+        include: { logs: { where: { deletedAt: null }, orderBy: { createdAt: 'asc' } } },
+      });
+      for (const stale of staleOpen) {
+        const lastRealLog = [...(stale.logs || [])].reverse().find((l) => l.source !== 'SYSTEM_AUTO_CLOSE' && l.createdAt);
+        let closeAt = lastRealLog?.createdAt ? new Date(lastRealLog.createdAt) : null;
+        if (!closeAt) {
+          try {
+            const staleShift = await getShiftForDate(employee_id, employee.organizationId, stale.date);
+            const endMin = shiftMinutesOfDay(staleShift?.endTime);
+            if (staleShift && endMin !== null) {
+              const key = zonedKey(stale.date, tz);
+              const startMin = shiftMinutesOfDay(staleShift.startTime) ?? 0;
+              let end = endMin;
+              if (end <= startMin) end += 24 * 60; // overnight
+              const base = businessDateInstant(key);
+              closeAt = new Date(base.getTime() + end * 60000);
+            }
+          } catch {}
+        }
+        if (!closeAt) closeAt = new Date(stale.checkIn);
+        if (closeAt < new Date(stale.checkIn)) closeAt = new Date(stale.checkIn);
+
+        const closedStale = await prisma.attendance.updateMany({
+          where: { id: stale.id, checkOut: null, deletedAt: null },
+          data: { checkOut: closeAt, autoClosed: true, missingClockOut: true },
+        });
+        if (closedStale.count > 0) {
+          await prisma.attendanceLogs.create({
+            data: {
+              deletedAt: null,
+              attendanceId: stale.id,
+              type: 'CHECK_OUT',
+              ipAddress: null,
+              geoLocation: null,
+              source: 'SYSTEM_AUTO_CLOSE',
+              createdAt: closeAt,
+            },
+          });
+          try {
+            const staleShift = await getShiftForDate(employee_id, employee.organizationId, stale.date);
+            const staleWeeklyOff = await getWeeklyOffForDate(employee_id, stale.date);
+            const staleComputed = await computeAttendanceStatus({ attendance: { ...stale, checkOut: closeAt }, shift: staleShift, weeklyOffDay: staleWeeklyOff, tz });
+            if (staleComputed) {
+              await prisma.attendance.update({
+                where: { id: stale.id },
+                data: {
+                  grossHours: staleComputed.grossHours,
+                  effectiveHours: staleComputed.effectiveHours,
+                  lateArrivalMinutes: staleComputed.lateArrivalMinutes,
+                  status: staleComputed.status,
+                },
+              });
+            }
+          } catch (e) {
+            console.warn('[CheckIn] stale session recompute failed', stale.id, e?.message);
+          }
+        }
+      }
 
       // find or create attendance for the punch's business date
       let attendance = await prisma.attendance.findFirst({
@@ -621,10 +754,10 @@ const impl = {
             organizationId: employee.organizationId,
             employeeId: employee_id,
             date: today,
-            checkIn: now,
+            checkIn: punchAt,
             checkOut: null,
             location:
-              latitude != null && longitude != null
+              hasGeo
                 ? { latitude, longitude }
                 : null,
             deletedAt: null
@@ -640,9 +773,9 @@ const impl = {
           attendance = await prisma.attendance.update({
             where: { id: attendance.id },
             data: {
-              checkIn: now,
+              checkIn: punchAt,
               location:
-                latitude != null && longitude != null
+                hasGeo
                   ? { latitude, longitude }
                   : attendance.location,
             },
@@ -651,9 +784,12 @@ const impl = {
           attendance = await prisma.attendance.update({
             where: { id: attendance.id },
             data: {
+              // A new session starts NOW — reusing the previous session's
+              // checkIn would compute late/effective hours from stale punches.
+              checkIn: punchAt,
               checkOut: null,
               location:
-                latitude != null && longitude != null
+                hasGeo
                   ? { latitude, longitude }
                   : attendance.location,
             },
@@ -668,10 +804,16 @@ const impl = {
           type: "CHECK_IN",
           ipAddress: ip_address || null,
           geoLocation:
-            latitude != null && longitude != null
+            hasGeo
               ? { latitude, longitude }
               : null,
-          source: source ?? "UNKNOWN",
+          source: biometric ? BIOMETRIC_SOURCE : source ?? "UNKNOWN",
+          metadata: biometricLogMetadata({
+            source,
+            device_id,
+            device_name,
+            punch_time,
+          }),
         },
       });
 
@@ -739,8 +881,16 @@ const impl = {
   // ----------------------
   CheckOut: async (call, callback) => {
     try {
-      const { employee_id, ip_address, latitude, longitude, source } =
-        call.request;
+      const {
+        employee_id,
+        ip_address,
+        latitude,
+        longitude,
+        source,
+        device_id,
+        device_name,
+        punch_time,
+      } = call.request;
 
       if (!employee_id || employee_id.length !== 24) {
         return callback({
@@ -760,14 +910,31 @@ const impl = {
         });
       }
 
-      // Phase 1 — clock-out enforces the SAME effective TTP, sources,
-      // webClockIn and IP-allowlist rules as clock-in (single gate).
-      await enforceWebPunchPolicy({ employee, ipAddress: ip_address });
+      const biometric = isBiometricSource(source);
+      // proto-loader emits 0 for omitted numeric fields — never persist a
+      // fake {0,0} geo location for punch sources that carry no coordinates.
+      const hasGeo =
+        latitude !== null && longitude !== null && (latitude !== 0 || longitude !== 0);
+      const punchAt = biometric
+        ? resolveDevicePunchAt(punch_time)
+        : new Date();
 
-      const now = new Date();
+      // Clock-out enforces the SAME effective TTP as clock-in (WEB gate keeps
+      // its original ordering).
+      if (!biometric) {
+        await enforceWebPunchPolicy({ employee, ipAddress: ip_address });
+      }
+
       // Phase 2 — same resolved business-date/timezone convention as CheckIn.
       const tz = await resolveAttendanceTimezone(employee);
-      const punchKey = zonedKey(now, tz);
+      const punchKey = zonedKey(punchAt, tz);
+
+      if (biometric) {
+        await enforceBiometricPunchPolicy({
+          employee,
+          businessDate: businessDateInstant(punchKey),
+        });
+      }
 
       // Phase 2 — attach the checkout to the employee's valid OPEN session:
       // the most recent row with checkIn set and checkOut null on this
@@ -792,6 +959,18 @@ const impl = {
         take: 1,
       });
       let attendance = openSessions[0] || null;
+
+      // A device cannot close a session before it was opened (bad device clock).
+      if (
+        biometric &&
+        attendance &&
+        punchAt.getTime() < new Date(attendance.checkIn).getTime()
+      ) {
+        return callback({
+          code: grpc.status.INVALID_ARGUMENT,
+          message: "Device punch_time cannot be earlier than the check-in time",
+        });
+      }
 
       if (!attendance) {
         // No open session. If this business date's row is already closed,
@@ -856,7 +1035,7 @@ const impl = {
       const maxSessionHours = Number(sessionShift?.maxShiftDurationHours) || null;
       if (
         maxSessionHours &&
-        now.getTime() - new Date(attendance.checkIn).getTime() >
+        punchAt.getTime() - new Date(attendance.checkIn).getTime() >
           maxSessionHours * 3600e3
       ) {
         return callback({
@@ -870,9 +1049,9 @@ const impl = {
       const closed = await prisma.attendance.updateMany({
         where: { id: attendance.id, checkOut: null, deletedAt: null },
         data: {
-          checkOut: now,
+          checkOut: punchAt,
           location:
-            latitude != null && longitude != null
+            hasGeo
               ? { latitude, longitude }
               : undefined,
         },
@@ -887,7 +1066,7 @@ const impl = {
           message: "Already checked out",
         });
       }
-      attendance = { ...attendance, checkOut: now };
+      attendance = { ...attendance, checkOut: punchAt };
 
       await prisma.attendanceLogs.create({
         data: { deletedAt: null,
@@ -895,10 +1074,16 @@ const impl = {
           type: "CHECK_OUT",
           ipAddress: ip_address || null,
           geoLocation:
-            latitude != null && longitude != null
+            hasGeo
               ? { latitude, longitude }
               : null,
-          source: source ?? "UNKNOWN",
+          source: biometric ? BIOMETRIC_SOURCE : source ?? "UNKNOWN",
+          metadata: biometricLogMetadata({
+            source,
+            device_id,
+            device_name,
+            punch_time,
+          }),
         },
       });
 

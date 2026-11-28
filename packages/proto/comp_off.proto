@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package comp_off;
+
+service CompOffService {
+  rpc CreateCompOff (CreateCompOffRequest) returns (CompOffResponse);
+  rpc GetCompOff (GetCompOffRequest) returns (CompOffResponse);
+  rpc ListCompOffs (ListCompOffsRequest) returns (ListCompOffsResponse);
+  rpc GetCompOffBalance (GetCompOffBalanceRequest) returns (CompOffBalanceResponse);
+}
+
+message CreateCompOffRequest {
+  string organization_id = 1;
+  string employee_id     = 2;
+  string worked_date     = 3; // yyyy-mm-dd
+  string requested_date  = 4; // yyyy-mm-dd optional
+  double days            = 5; // default 1
+  string reason          = 6;
+}
+
+message GetCompOffRequest { string comp_off_id = 1; }
+
+message ListCompOffsRequest {
+  string organization_id = 1;
+  string employee_id     = 2;
+  string status          = 3;
+}
+
+message GetCompOffBalanceRequest {
+  string organization_id = 1;
+  string employee_id     = 2;
+}
+
+message CompOff {
+  string id                  = 1;
+  string organization_id     = 2;
+  string employee_id         = 3;
+  string worked_date         = 4;
+  string requested_date      = 5;
+  double days                = 6;
+  string reason              = 7;
+  string status              = 8;
+  string approval_instance_id = 9;
+  string expires_at          = 10;
+  string created_at          = 11;
+  string updated_at          = 12;
+}
+
+message CompOffResponse {
+  bool success = 1;
+  string message = 2;
+  CompOff comp_off = 3;
+}
+
+message ListCompOffsResponse {
+  bool success = 1;
+  string message = 2;
+  repeated CompOff comp_offs = 3;
+  int32 total = 4;
+}
+
+message CompOffBalanceResponse {
+  bool success = 1;
+  string message = 2;
+  double available = 3;
+  double pending = 4;
+  double approved = 5;
+  double consumed = 6;
+}

@@ -8,14 +8,22 @@ dotenv.config();
 const PORT = Number(process.env.ATTENDANCE_LOG_SERVICE_PORT || 5070);
 const attendanceLogProto = loadProto('attendance_log');
 
+const IST_TZ = 'Asia/Kolkata';
+
 function toDateString(d) {
   if (!d) return '';
   const dt = new Date(d);
   if (isNaN(dt)) return '';
-  const year = dt.getUTCFullYear();
-  const month = String(dt.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(dt.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+  // Attendance business dates are stored as date-only calendar keys; format in IST
+  // to avoid UTC/local-host drift shifting logs to the wrong day.
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(dt);
+  const get = (type) => parts.find((p) => p.type === type)?.value || '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
 function mapAttendanceLog(log) {

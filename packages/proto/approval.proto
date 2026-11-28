@@ -54,6 +54,9 @@ message RegularisationSummary {
   string date            = 5;
   string reason          = 6;
   string status          = 7;
+  string type            = 8;
+  string requested_in_time  = 9;
+  string requested_out_time = 10;
 }
 
 message WorkdaySummary {
@@ -67,6 +70,18 @@ message WorkdaySummary {
   string end_time        = 8;
   string reason          = 9;
   string status          = 10;
+}
+
+message CompOffSummary {
+  string id                 = 1;
+  string organization_id    = 2;
+  string employee_id        = 3;
+  string worked_date        = 4;
+  string requested_date     = 5;
+  double days               = 6;
+  string reason             = 7;
+  string status             = 8;
+  string expires_at         = 9;
 }
 
 // =======================================================
@@ -241,6 +256,7 @@ message ApprovalInstanceMessage {
   LeaveSummary          leave          = 12;
   RegularisationSummary regularisation = 13;
   WorkdaySummary        workday        = 14;
+  CompOffSummary        comp_off       = 16;
 
   repeated ApprovalLogMessage logs = 15;
 }
