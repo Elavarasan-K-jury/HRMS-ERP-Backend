@@ -9,6 +9,7 @@ import {
 import { enqueueAttendanceReport } from "./attendanceReport.worker.js";
 // Phase 1 — Time Tracking Policy foundation (new attendance flow).
 import { timeTrackingPolicyImpl } from "./timeTrackingPolicy.js";
+import { penalizationPolicyImpl } from "./penalizationPolicy.js";
 // Phase 1 — TTP is the SINGLE source of truth for WEB punch eligibility
 // (sources / webClockIn / web_config IP allowlist). Replaces the legacy
 // enforceNetworkPolicy + enforceGeoFence calls on the CheckIn/CheckOut path.
@@ -36,6 +37,7 @@ dotenv.config();
 const PORT = Number(process.env.ATTENDANCE_SERVICE_PORT || 5062);
 const attendanceProto = loadProto("attendance");
 const timeTrackingPolicyProto = loadProto("time_tracking_policy");
+const penalizationPolicyProto = loadProto("penalization_policy");
 
 /* ===========================
    Helper: parse ISO date/time
@@ -549,6 +551,10 @@ function mapAttendanceToProto(att) {
     effective_hours: att.effectiveHours ?? 0,
     late_arrival_minutes: att.lateArrivalMinutes ?? 0,
     status: att.status ?? "PENDING",
+    is_penalized: !!att.isPenalized,
+    penalty_days: att.penaltyDays ?? 0,
+    penalty_reason: att.penaltyReason || "",
+    penalty_type: att.penaltyType || "",
     logs: att.logs && att.logs.map(e => ({
       ...e,
       createdAt: e.createdAt ? formatDateTime(e.createdAt) : '',
@@ -2277,6 +2283,10 @@ async function main() {
   server.addService(
     timeTrackingPolicyProto.TimeTrackingPolicyService.service,
     timeTrackingPolicyImpl
+  );
+  server.addService(
+    penalizationPolicyProto.PenalizationPolicyService.service,
+    penalizationPolicyImpl
   );
 
   await new Promise((resolve, reject) => {

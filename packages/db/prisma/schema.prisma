@@ -79,28 +79,28 @@ model Locations {
 }
 
 model Organizations {
-  id                            String                          @id @default(auto()) @map("_id") @db.ObjectId
+  id                            String                            @id @default(auto()) @map("_id") @db.ObjectId
   name                          String
-  domain                        String                          @unique
-  GSTNumber                     String?                         @map("gst_number")
+  domain                        String                            @unique
+  GSTNumber                     String?                           @map("gst_number")
   email                         String?
-  contactPersonName             String?                         @map("contact_person_name")
-  contactPersonNumber           String?                         @map("contact_person_number")
-  accessToken                   String?                         @map("access_token")
-  refreshToken                  String?                         @map("refresh_token")
+  contactPersonName             String?                           @map("contact_person_name")
+  contactPersonNumber           String?                           @map("contact_person_number")
+  accessToken                   String?                           @map("access_token")
+  refreshToken                  String?                           @map("refresh_token")
   note                          String?
   industry                      String?
   size                          Int?
-  activeEmployee                Int?                            @default(0)
-  totalEmployee                 Int?                            @default(0)
+  activeEmployee                Int?                              @default(0)
+  totalEmployee                 Int?                              @default(0)
   address                       Json?
-  createdAt                     DateTime                        @map("created_at")
-  updatedAt                     DateTime                        @map("updated_at")
-  deletedAt                     DateTime?                       @map("deleted_at")
-   attendance                    Attendance[]
+  createdAt                     DateTime                          @map("created_at")
+  updatedAt                     DateTime                          @map("updated_at")
+  deletedAt                     DateTime?                         @map("deleted_at")
+  attendance                    Attendance[]
   compOffRequests               CompOffRequest[]
-   biometricDevices              BiometricDevice[]
-   departments                   OrganizationDepartments[]
+  biometricDevices              BiometricDevice[]
+  departments                   OrganizationDepartments[]
   designations                  OrganizationDesignations[]
   employees                     OrganizationEmployees[]
   employeeNumberSeries          EmployeeNumberSeries[]
@@ -112,32 +112,34 @@ model Organizations {
   attendancePolicies            AttendancePolicies[]
   timeTrackingPolicies          TimeTrackingPolicies[]
   timeTrackingPolicyAssignments TimeTrackingPolicyAssignments[]
+  penalizationPolicies          PenalizationPolicies[]
+  penalizationPolicyAssignments PenalizationPolicyAssignments[]
   shiftPolicies                 ShiftPolicies[]
-   holidayPolicies               HolidayPolicies[]
-   holidayPolicyAssignments      EmployeeHolidayPolicyAssignment[]
-   probationPolicies             ProbationPolicies[]
+  holidayPolicies               HolidayPolicies[]
+  holidayPolicyAssignments      EmployeeHolidayPolicyAssignment[]
+  probationPolicies             ProbationPolicies[]
   probationEvaluationMilestones ProbationEvaluationMilestones[]
   networkpolicies               NetworkPolicies[]
   approvalLogs                  ApprovalLogs[]
   approvalInstances             ApprovalInstance[]
   approvers                     ApprovalFlowApprovers[]
   leaveRequests                 LeaveRequests[]
-   workrequests                  WorkdayRequests[]
-   approvalflows                 ApprovalFlows[]
-    regularisations               AttendanceRegularisation[]
-    weeklyOffPolicies             WeeklyOffPolicy[]
+  workrequests                  WorkdayRequests[]
+  approvalflows                 ApprovalFlows[]
+  regularisations               AttendanceRegularisation[]
+  weeklyOffPolicies             WeeklyOffPolicy[]
 
-   smsNotification      Boolean @default(false)
+  smsNotification      Boolean @default(false)
   emailNotification    Boolean @default(true)
   whatsappNotification Boolean @default(false)
   pushNotification     Boolean @default(true)
 
-  maxEmployees              Int?                        @default(20) @map("max_employees")
-  maxStorageInGB            Int?                        @default(10) @map("max_storage_in_gb")
-  maxApiRatePerMin          Int?                        @default(1000) @map("max_api_rate_per_minute")
-  maxPayrollRunsPerMonth    Int?                        @default(1) @map("max_payout_runs_per_month")
-  maxLeavePolicies          Int?                        @default(5) @map("max_leave_policies")
-  maxAdminAccounts          Int?                        @default(3) @map("max_admin_accounts")
+  maxEmployees              Int?                  @default(20) @map("max_employees")
+  maxStorageInGB            Int?                  @default(10) @map("max_storage_in_gb")
+  maxApiRatePerMin          Int?                  @default(1000) @map("max_api_rate_per_minute")
+  maxPayrollRunsPerMonth    Int?                  @default(1) @map("max_payout_runs_per_month")
+  maxLeavePolicies          Int?                  @default(5) @map("max_leave_policies")
+  maxAdminAccounts          Int?                  @default(3) @map("max_admin_accounts")
   attendanceReports         AttendanceReports[]
   salaryComponentDefinition ComponentDefinition[]
   salaryTemplates           SalaryTemplate[]
@@ -265,7 +267,7 @@ model ExpensePolicy {
   id                    String    @id @default(auto()) @map("_id") @db.ObjectId
   organizationId        String    @map("organization_id") @db.ObjectId
   name                  String
-    description    String?
+  description           String?
   baseCurrency          String    @map("base_currency")
   payoutMode            String?   @map("payout_mode")
   allowFutureDateClaims Boolean   @default(false) @map("allow_future_date_claims")
@@ -556,14 +558,14 @@ model OrganizationEmployees {
   reportingTo        EmployeeDepartments[]     @relation("reporting_to_employee")
   headingDepartments OrganizationDepartments[] @relation("DepartmentHead")
 
-  costCenterId String?      @map("cost_center_id") @db.ObjectId
+  costCenterId String? @map("cost_center_id") @db.ObjectId
 
   payGradeId String?    @map("pay_grade_id") @db.ObjectId
   payGrade   PayGrades? @relation(fields: [payGradeId], references: [id], onDelete: SetNull, onUpdate: NoAction)
 
-  noticePeriodPolicies           NoticePeriodPolicyEmployee[]
-  policyAssignments              ExpensePolicyEmployee[]
-  holidayPolicyAssignments       EmployeeHolidayPolicyAssignment[]
+  noticePeriodPolicies     NoticePeriodPolicyEmployee[]
+  policyAssignments        ExpensePolicyEmployee[]
+  holidayPolicyAssignments EmployeeHolidayPolicyAssignment[]
 
   bandId String? @map("band_id") @db.ObjectId
 
@@ -575,41 +577,42 @@ model OrganizationEmployees {
   locationId String?                 @map("location_id") @db.ObjectId
   location   Locations?              @relation(fields: [locationId], references: [id])
 
-  organization            Organizations              @relation(fields: [organizationId], references: [id])
-  category                EmployeeCategories?        @relation(fields: [categoryId], references: [id])
-  probationPolicy         ProbationPolicies?         @relation(fields: [probationPolicyId], references: [id])
-  designation             OrganizationDesignations?  @relation("DesignationEmployees", fields: [designationId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  organization            Organizations                 @relation(fields: [organizationId], references: [id])
+  category                EmployeeCategories?           @relation(fields: [categoryId], references: [id])
+  probationPolicy         ProbationPolicies?            @relation(fields: [probationPolicyId], references: [id])
+  designation             OrganizationDesignations?     @relation("DesignationEmployees", fields: [designationId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   attendance              Attendance[]
-   departmentAssignments   EmployeeDepartments[]
-   EmployeeShiftAssignment EmployeeShiftAssignment[]
-   weeklyOffAssignments    EmployeeWeeklyOffAssignment[]
+  departmentAssignments   EmployeeDepartments[]
+  EmployeeShiftAssignment EmployeeShiftAssignment[]
+  weeklyOffAssignments    EmployeeWeeklyOffAssignment[]
   regularisations         AttendanceRegularisation[]
   compOffRequests         CompOffRequest[]
   leaveRequests           LeaveRequests[]
   workrequests            WorkdayRequests[]
   loginLogs               LoginLogs[]
 
-  createdAt                   DateTime                              @default(now()) @map("created_at")
-  updatedAt                   DateTime                              @updatedAt @map("updated_at")
-  deletedAt                   DateTime?                             @map("deleted_at")
-  organizationDepartments     OrganizationDepartments[]
-  attendanceReports           AttendanceReports[]
-  salaryStructures            SalaryStructure[]
-  salaryRevisions             SalaryRevision[]
-  payslips                    Payslip[]
-  SharedWithEmployees         FolderSharedWithEmployees[]           @relation("employees")
-  SharedByEmployees           FolderSharedWithEmployees[]           @relation("addedBy")
-  folders                     Folders[]
-  files                       Files[]
-  ExpenseApprovals            Expenses[]                            @relation("ExpenseApprover")
-  MyExpenses                  Expenses[]                            @relation("MyExpenses")
-  roleAssignments             EmployeeRoleAssignments[]             @relation("EmployeeRoleAssignments")
+  createdAt                     DateTime                              @default(now()) @map("created_at")
+  updatedAt                     DateTime                              @updatedAt @map("updated_at")
+  deletedAt                     DateTime?                             @map("deleted_at")
+  organizationDepartments       OrganizationDepartments[]
+  attendanceReports             AttendanceReports[]
+  salaryStructures              SalaryStructure[]
+  salaryRevisions               SalaryRevision[]
+  payslips                      Payslip[]
+  SharedWithEmployees           FolderSharedWithEmployees[]           @relation("employees")
+  SharedByEmployees             FolderSharedWithEmployees[]           @relation("addedBy")
+  folders                       Folders[]
+  files                         Files[]
+  ExpenseApprovals              Expenses[]                            @relation("ExpenseApprover")
+  MyExpenses                    Expenses[]                            @relation("MyExpenses")
+  roleAssignments               EmployeeRoleAssignments[]             @relation("EmployeeRoleAssignments")
   timeTrackingPolicyAssignments TimeTrackingPolicyAssignments[]
-  employeeDocumentAssignments EmployeeDocumentAssignment[]
-  employeeDocumentSubmissions EmployeeDocumentSubmission[]
-  relationships               EmployeeRelationship[]
-  orgDocumentViews            OrganizationDocumentView[]
-  orgDocumentAcks             OrganizationDocumentAcknowledgement[]
+  penalizationPolicyAssignments PenalizationPolicyAssignments[]
+  employeeDocumentAssignments   EmployeeDocumentAssignment[]
+  employeeDocumentSubmissions   EmployeeDocumentSubmission[]
+  relationships                 EmployeeRelationship[]
+  orgDocumentViews              OrganizationDocumentView[]
+  orgDocumentAcks               OrganizationDocumentAcknowledgement[]
 }
 
 model LoginLogs {
@@ -690,16 +693,20 @@ model Attendance {
   effectiveHours     Float?    @map("effective_hours")
   lateArrivalMinutes Int?      @map("late_arrival_minutes")
 
-  status    AttendanceStatus @default(PENDING)
-  isHoliday Boolean          @default(false) @map("is_holiday")
-  requests  Json?
-  notes     String?
-  autoClosed       Boolean   @default(false) @map("auto_closed")
-  missingClockOut  Boolean   @default(false) @map("missing_clock_out")
-  createdAt DateTime         @default(now()) @map("created_at")
-  updatedAt DateTime         @updatedAt @map("updated_at")
-  deletedAt DateTime?        @map("deleted_at")
-  mode      AttendanceMode?  @default(OFFICE)
+  status          AttendanceStatus @default(PENDING)
+  isHoliday       Boolean          @default(false) @map("is_holiday")
+  requests        Json?
+  notes           String?
+  autoClosed      Boolean          @default(false) @map("auto_closed")
+  missingClockOut Boolean          @default(false) @map("missing_clock_out")
+  isPenalized     Boolean          @default(false) @map("is_penalized")
+  penaltyDays     Float?           @map("penalty_days")
+  penaltyReason   String?          @map("penalty_reason")
+  penaltyType     String?          @map("penalty_type") // LOSS_OF_PAY | PAID_LEAVE
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+  deletedAt       DateTime?        @map("deleted_at")
+  mode            AttendanceMode?  @default(OFFICE)
 
   // Relations
   organization    Organizations              @relation(fields: [organizationId], references: [id])
@@ -803,29 +810,37 @@ enum RegularisationStatus {
   PENDING
   APPROVED
   REJECTED
+  CANCELLED
 }
 
 model AttendanceRegularisation {
-  id                 String                 @id @default(auto()) @map("_id") @db.ObjectId
-  organizationId     String                 @map("organization_id") @db.ObjectId
-  attendanceId       String                 @db.ObjectId
-  employeeId         String                 @db.ObjectId
-  date               DateTime               @db.Date
-  type               String                 // ADJUST_LOGS | EXEMPT_PENALTY
-  requestedInTime    DateTime?              @map("requested_in_time")
-  requestedOutTime   DateTime?              @map("requested_out_time")
+  id                 String               @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId     String               @map("organization_id") @db.ObjectId
+  attendanceId       String               @db.ObjectId
+  employeeId         String               @db.ObjectId
+  date               DateTime             @db.Date
+  type               String // ADJUST_LOGS | EXEMPT_PENALTY
+  requestedInTime    DateTime?            @map("requested_in_time")
+  requestedOutTime   DateTime?            @map("requested_out_time")
   note               String
-  status             RegularisationStatus   @default(PENDING)
-  approvalInstanceId String?                @map("approval_instance_id") @db.ObjectId
-  isBulkAction       Boolean                @default(false) @map("is_bulk_action")
-  createdBy          String                 @map("created_by") @db.ObjectId
-  createdAt          DateTime               @default(now()) @map("created_at")
-  updatedAt          DateTime               @updatedAt @map("updated_at")
-  deletedAt          DateTime?              @map("deleted_at")
+  status             RegularisationStatus @default(PENDING)
+  approvalInstanceId String?              @map("approval_instance_id") @db.ObjectId
+  isBulkAction       Boolean              @default(false) @map("is_bulk_action")
+  createdBy          String               @map("created_by") @db.ObjectId
+  updatedBy          String?              @map("updated_by") @db.ObjectId
+  cancelledAt        DateTime?            @map("cancelled_at")
+  cancelledBy        String?              @map("cancelled_by") @db.ObjectId
+  rejectReason       String?              @map("reject_reason")
+  originalAttendance Json?                @map("original_attendance")
+  potentialPenalty   Json?                @map("potential_penalty")
+  history            Json?                @map("history")
+  createdAt          DateTime             @default(now()) @map("created_at")
+  updatedAt          DateTime             @updatedAt @map("updated_at")
+  deletedAt          DateTime?            @map("deleted_at")
 
-  attendance Attendance?            @relation(fields: [attendanceId], references: [id])
-  employee   OrganizationEmployees? @relation(fields: [employeeId], references: [id])
-  organization Organizations       @relation(fields: [organizationId], references: [id])
+  attendance   Attendance?            @relation(fields: [attendanceId], references: [id])
+  employee     OrganizationEmployees? @relation(fields: [employeeId], references: [id])
+  organization Organizations          @relation(fields: [organizationId], references: [id])
 }
 
 model CompOffRequest {
@@ -944,10 +959,10 @@ model Holidays {
   policyId String?          @map("policy_id") @db.ObjectId
   policy   HolidayPolicies? @relation(fields: [policyId], references: [id])
 
-  date           DateTime
-  name           String
-  type           HolidayType @default(PUBLIC)
-  leaveOptional  Boolean     @default(false) @map("leave_optional")
+  date          DateTime
+  name          String
+  type          HolidayType @default(PUBLIC)
+  leaveOptional Boolean     @default(false) @map("leave_optional")
 
   organization Organizations @relation(fields: [organizationId], references: [id])
   createdAt    DateTime      @default(now()) @map("created_at")
@@ -983,7 +998,7 @@ model WeeklyOffPolicy {
   updatedAt      DateTime  @updatedAt @map("updated_at")
   deletedAt      DateTime? @map("deleted_at")
 
-  organization Organizations              @relation(fields: [organizationId], references: [id])
+  organization Organizations                 @relation(fields: [organizationId], references: [id])
   assignments  EmployeeWeeklyOffAssignment[]
 }
 
@@ -997,8 +1012,8 @@ model EmployeeWeeklyOffAssignment {
   updatedAt         DateTime  @updatedAt @map("updated_at")
   deletedAt         DateTime? @map("deleted_at")
 
-  employee       OrganizationEmployees @relation(fields: [employeeId], references: [id])
-  weeklyOffPolicy WeeklyOffPolicy      @relation(fields: [weeklyOffPolicyId], references: [id])
+  employee        OrganizationEmployees @relation(fields: [employeeId], references: [id])
+  weeklyOffPolicy WeeklyOffPolicy       @relation(fields: [weeklyOffPolicyId], references: [id])
 }
 
 model GeoFences {
@@ -1081,7 +1096,7 @@ model LeaveRequests {
   isHalfDay    Boolean? @default(false)
   halfDayType  String?  @default("FIRST_HALF") // FIRST_HALF | SECOND_HALF
   startHalfDay String?  @map("start_half_day") // FIRST_HALF | SECOND_HALF | null (full day)
-  endHalfDay   String?  @map("end_half_day")   // FIRST_HALF | SECOND_HALF | null (full day)
+  endHalfDay   String?  @map("end_half_day") // FIRST_HALF | SECOND_HALF | null (full day)
 
   reason    String?
   documents Json? // uploaded files
@@ -1115,9 +1130,9 @@ model LeaveBalance {
   leaveTypeId    String   @map("leave_type_id") @db.ObjectId
   organizationId String   @map("organization_id") @db.ObjectId
   year           Int
-  allocated      Float?   // null = unlimited (leave type has no allocation), 0 = zero days, >0 = allocated days
+  allocated      Float? // null = unlimited (leave type has no allocation), 0 = zero days, >0 = allocated days
   used           Float    @default(0)
-  pending        Float    @default(0)   // reserved by pending requests, released on reject/cancel
+  pending        Float    @default(0) // reserved by pending requests, released on reject/cancel
   carriedForward Float    @default(0)
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
@@ -1127,26 +1142,26 @@ model LeaveBalance {
 }
 
 model AttendancePolicies {
-  id                     String  @id @default(auto()) @map("_id") @db.ObjectId
-  organizationId         String  @map("organization_id") @db.ObjectId
-  name                   String // "Default Attendance Policy"
-  graceMinutes           Int?    @default(10) // Late grace period
-  halfDayMinutes         Int?    @default(240) // 4 hours
-  fullDayMinutes         Int?    @default(480) // 8 hours
-  allowGeoCheckIn        Boolean @default(true)
-  allowOutsideGeo        Boolean @default(false)
-  autoMarkAbsent         Boolean @default(true)
-  checkInBufferMin       Int?    @default(15)
-  checkOutBufferMin      Int?    @default(15)
-  roundingStrategy       String? // e.g. "nearest_15_min"
-  overtimeAllowed        Boolean @default(false)
-  minOvertimeMinutes     Int?    @default(30)
-  allowRegularisation    Boolean @default(true) // whether employees can submit regularisation requests
-  regularisationMode     String  @default("BOTH") // ADJUST_LOGS | EXEMPT_PENALTY | BOTH
+  id                        String  @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId            String  @map("organization_id") @db.ObjectId
+  name                      String // "Default Attendance Policy"
+  graceMinutes              Int?    @default(10) // Late grace period
+  halfDayMinutes            Int?    @default(240) // 4 hours
+  fullDayMinutes            Int?    @default(480) // 8 hours
+  allowGeoCheckIn           Boolean @default(true)
+  allowOutsideGeo           Boolean @default(false)
+  autoMarkAbsent            Boolean @default(true)
+  checkInBufferMin          Int?    @default(15)
+  checkOutBufferMin         Int?    @default(15)
+  roundingStrategy          String? // e.g. "nearest_15_min"
+  overtimeAllowed           Boolean @default(false)
+  minOvertimeMinutes        Int?    @default(30)
+  allowRegularisation       Boolean @default(true) // whether employees can submit regularisation requests
+  regularisationMode        String  @default("BOTH") // ADJUST_LOGS | EXEMPT_PENALTY | BOTH
   maxRegularisationRequests Int? // Maximum number of regularisation requests an employee can submit within the period defined below. null = unlimited
-  regularisationPeriod   String  @default("MONTHLY") // MONTHLY | WEEKLY | YEARLY — bucket for maxRegularisationRequests
-  regularisationWindowDays Int?  @default(30) // hard cutoff: cannot regularise beyond this
-  isActive               Boolean @default(true)
+  regularisationPeriod      String  @default("MONTHLY") // MONTHLY | WEEKLY | YEARLY — bucket for maxRegularisationRequests
+  regularisationWindowDays  Int?    @default(30) // hard cutoff: cannot regularise beyond this
+  isActive                  Boolean @default(true)
 
   organization Organizations @relation(fields: [organizationId], references: [id])
   createdAt    DateTime      @default(now()) @map("created_at")
@@ -1169,12 +1184,12 @@ enum TimeTrackingPolicyStatus {
 }
 
 model TimeTrackingPolicies {
-  id             String                  @id @default(auto()) @map("_id") @db.ObjectId
-  organizationId String                  @map("organization_id") @db.ObjectId
+  id             String                   @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String                   @map("organization_id") @db.ObjectId
   name           String
   description    String?
   status         TimeTrackingPolicyStatus @default(DRAFT)
-  isDefault      Boolean                 @default(false) @map("is_default")
+  isDefault      Boolean                  @default(false) @map("is_default")
 
   // Explicit source selection (never inferred from section config values).
   sources AttendanceSource[]
@@ -1207,9 +1222,60 @@ model TimeTrackingPolicyAssignments {
   effectiveFrom  DateTime  @map("effective_from")
   effectiveTo    DateTime? @map("effective_to")
 
+  organization Organizations         @relation(fields: [organizationId], references: [id])
+  policy       TimeTrackingPolicies  @relation(fields: [policyId], references: [id])
+  employee     OrganizationEmployees @relation(fields: [employeeId], references: [id])
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([employeeId, effectiveFrom])
+  @@index([policyId])
+  @@index([organizationId])
+}
+
+enum PenalizationPolicyStatus {
+  DRAFT
+  ACTIVE
+  ARCHIVED
+}
+
+model PenalizationPolicies {
+  id             String                   @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String                   @map("organization_id") @db.ObjectId
+  name           String
+  description    String?
+  status         PenalizationPolicyStatus @default(DRAFT)
+  isDefault      Boolean                  @default(false) @map("is_default")
+  effectiveFrom  DateTime?                @map("effective_from")
+  deductionMode  String                   @default("LOSS_OF_PAY") @map("deduction_mode") // LOSS_OF_PAY | PAID_LEAVE
+  bufferDays     Int                      @default(0) @map("buffer_days")
+  reasons        String[]                 @default([])
+  rules          Json?
+  isActive       Boolean                  @default(true) @map("is_active")
+
   organization Organizations                   @relation(fields: [organizationId], references: [id])
-  policy       TimeTrackingPolicies           @relation(fields: [policyId], references: [id])
-  employee     OrganizationEmployees          @relation(fields: [employeeId], references: [id])
+  assignments  PenalizationPolicyAssignments[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([organizationId])
+}
+
+model PenalizationPolicyAssignments {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String    @map("organization_id") @db.ObjectId
+  policyId       String    @map("policy_id") @db.ObjectId
+  employeeId     String    @map("employee_id") @db.ObjectId
+  effectiveFrom  DateTime  @map("effective_from")
+  effectiveTo    DateTime? @map("effective_to")
+
+  organization Organizations         @relation(fields: [organizationId], references: [id])
+  policy       PenalizationPolicies  @relation(fields: [policyId], references: [id])
+  employee     OrganizationEmployees @relation(fields: [employeeId], references: [id])
 
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
@@ -1240,12 +1306,12 @@ model ShiftPolicies {
 }
 
 model HolidayPolicies {
-  id             String   @id @default(auto()) @map("_id") @db.ObjectId
-  organizationId String   @map("organization_id") @db.ObjectId
+  id             String  @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String  @map("organization_id") @db.ObjectId
   name           String
-  isActive       Boolean  @default(true)
+  isActive       Boolean @default(true)
 
-  organization Organizations         @relation(fields: [organizationId], references: [id])
+  organization Organizations                     @relation(fields: [organizationId], references: [id])
   holidays     Holidays[]
   assignments  EmployeeHolidayPolicyAssignment[]
 

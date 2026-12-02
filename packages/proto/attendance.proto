@@ -112,6 +112,10 @@ message AttendanceObject {
 
   int32 late_arrival_minutes = 9;
   string status = 10; // PRESENT | ABSENT | HALF_DAY | HOLIDAY | LATE | PENDING
+  bool is_penalized = 11;
+  double penalty_days = 12;
+  string penalty_reason = 13;
+  string penalty_type = 14;
 }
 message AttendanceListItem {
   string id = 1;
@@ -131,6 +135,10 @@ message AttendanceListItem {
 
   Employee employee = 12;
   Organization organization = 13;
+  bool is_penalized = 14;
+  double penalty_days = 15;
+  string penalty_reason = 16;
+  string penalty_type = 17;
 }
 
 message Employee {

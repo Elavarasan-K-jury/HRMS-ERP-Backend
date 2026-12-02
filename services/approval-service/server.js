@@ -1269,6 +1269,14 @@ const instanceImpl = {
         const empId = entityEmployeeMap.get(inst.id);
         const emp = empId ? empMap.get(empId) : null;
         const entityData = entityDataMap.get(inst.id);
+
+        // Skip stale/orphan approval instances whose underlying entity is missing/soft-deleted.
+        if (!entityData) continue;
+        if (inst.entityType === 'REGULARISATION') {
+          const regStatus = String(entityData.status || '').toUpperCase();
+          if (entityData.deletedAt || !['PENDING', 'IN_PROGRESS'].includes(regStatus)) continue;
+        }
+
         const logs = logsByInstance.get(inst.id) || [];
         const logsMapped = logs.map((l) => mapLog(l, approverMap));
 

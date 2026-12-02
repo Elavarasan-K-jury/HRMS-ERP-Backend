@@ -7,6 +7,9 @@ service RegularisationService {
   rpc GetRegularisation (GetRegularisationRequest) returns (RegularisationResponse);
   rpc ListRegularisations (ListRegularisationRequest) returns (ListRegularisationResponse);
   rpc BulkRegularise (BulkRegulariseRequest) returns (BulkRegulariseResponse);
+  rpc GetRegularisationUsage (GetRegularisationUsageRequest) returns (GetRegularisationUsageResponse);
+  rpc UpdateRegularisation (UpdateRegularisationRequest) returns (RegularisationResponse);
+  rpc CancelRegularisation (CancelRegularisationRequest) returns (RegularisationResponse);
 }
 
 message CreateRegularisationRequest {
@@ -64,6 +67,13 @@ message RegularisationObject {
   bool   is_bulk_action     = 12;
   string created_by         = 13;
   string created_at         = 14;
+  string updated_at         = 15;
+  string reject_reason      = 16;
+  string original_attendance_json = 17;
+  string potential_penalty_json = 18;
+  string history_json = 19;
+  string employee_name      = 20;
+  string employee_code      = 21;
 }
 
 message RegularisationResponse {
@@ -83,4 +93,34 @@ message BulkRegulariseResult {
   string attendance_id = 1;
   string status        = 2; // SUCCESS | FAILED
   string message       = 3;
+}
+
+message GetRegularisationUsageRequest {
+  string organization_id = 1;
+  string employee_id = 2;
+  string month = 3; // YYYY-MM optional
+}
+
+message GetRegularisationUsageResponse {
+  int32 used = 1;
+  int32 max = 2;
+  int32 remaining = 3;
+  string period = 4;
+}
+
+message UpdateRegularisationRequest {
+  string regularisation_id = 1;
+  string organization_id = 2;
+  string employee_id = 3;
+  string type = 4;
+  string requested_in_time = 5;
+  string requested_out_time = 6;
+  string note = 7;
+}
+
+message CancelRegularisationRequest {
+  string regularisation_id = 1;
+  string organization_id = 2;
+  string employee_id = 3;
+  string reason = 4;
 }

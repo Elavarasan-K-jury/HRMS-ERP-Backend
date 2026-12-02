@@ -387,11 +387,11 @@ const impl = {
                 organizationId: data.organization_id || existing.organizationId,
                 name: data.name || existing.name,
                 code: data.code ?? existing.code,
-                parentId: data.parent_id || existing.parentId,
-                departmentHeadId: data.department_head_id || existing.departmentHeadId,
-                departmentHeadStratDate: data.department_head_start_date
+                parentId: data.parent_id || null,
+                departmentHeadId: data.department_head_id || null,
+                departmentHeadStartDate: data.department_head_start_date
                     ? new Date(data.department_head_start_date)
-                    : existing.departmentHeadStratDate,
+                    : null,
                 description: data.description ?? existing.description,
                 note: data.note ?? existing.note,
                 updatedAt: new Date(),
@@ -529,7 +529,7 @@ function mapDepartment(dept) {
             name: dept.parent.name,
         } : null,
         department_head_id: dept.departmentHeadId ?? null,
-        department_head_start_date: dept.departmentHeadStratDate?.toISOString() ?? '',
+        department_head_start_date: dept.departmentHeadStartDate?.toISOString() ?? '',
         description: dept.description ?? '',
         note: dept.note ?? '',
         department_head: dept.departmentHead && mapDepartmentHead(dept.departmentHead),
