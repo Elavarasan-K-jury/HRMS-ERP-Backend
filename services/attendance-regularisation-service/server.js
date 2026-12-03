@@ -184,49 +184,54 @@ const impl = {
                 }
             }
 
-            // Count-per-period cap. Default: 3 requests per month (Keka-like).
-            // Buckets on createdAt (submission time).
+            // Count-per-period cap. Prefer TTP config; fallback to attendance policy.
             {
-                const maxRequests = policy?.maxRegularisationRequests != null
-                    ? policy.maxRegularisationRequests
-                    : 3;
-                const period = (policy?.regularisationPeriod || 'MONTHLY').toUpperCase();
-                const bucket = new Date();
-                let periodStart;
-                let periodEnd;
-                let periodLabel = 'month';
-                if (period === 'WEEKLY') {
-                    const day = bucket.getDay();
-                    const diff = (day + 6) % 7; // Monday-start week
-                    periodStart = new Date(bucket);
-                    periodStart.setDate(bucket.getDate() - diff);
-                    periodStart.setHours(0, 0, 0, 0);
-                    periodEnd = new Date(periodStart);
-                    periodEnd.setDate(periodStart.getDate() + 6);
-                    periodEnd.setHours(23, 59, 59, 999);
-                    periodLabel = 'week';
-                } else if (period === 'YEARLY') {
-                    periodStart = new Date(bucket.getFullYear(), 0, 1);
-                    periodEnd = new Date(bucket.getFullYear(), 11, 31, 23, 59, 59, 999);
-                    periodLabel = 'year';
-                } else {
-                    periodStart = new Date(bucket.getFullYear(), bucket.getMonth(), 1);
-                    periodEnd = new Date(bucket.getFullYear(), bucket.getMonth() + 1, 0, 23, 59, 59, 999);
-                    periodLabel = 'month';
-                }
-                const usedCount = await prisma.attendanceRegularisation.count({
-                    where: {
-                        deletedAt: null,
-                        employeeId: employee_id,
-                        status: { in: ['PENDING', 'APPROVED'] },
-                        createdAt: { gte: periodStart, lte: periodEnd },
-                    },
-                });
-                if (usedCount >= maxRequests) {
-                    return cb({
-                        code: grpc.status.FAILED_PRECONDITION,
-                        message: `${maxRequests} regularization(s) already done for this ${periodLabel}. You cannot submit more this ${periodLabel}.`,
+                let maxRequests = policy?.maxRegularisationRequests != null ? policy.maxRegularisationRequests : 3;
+                let period = (policy?.regularisationPeriod || 'MONTHLY').toUpperCase();
+                let hasLimit = true;
+                try {
+                    const ttp = await prisma.timeTrackingPolicies.findFirst({ where: { organizationId: organization_id, deletedAt: null, isDefault: true } });
+                    const cfg = ttp?.regularisationConfig && typeof ttp.regularisationConfig === 'object' ? ttp.regularisationConfig : {};
+                    hasLimit = cfg.attendanceRegularisationFrequencyEnabled === true;
+                    if (cfg.attendanceRegularisationFrequency) period = String(cfg.attendanceRegularisationFrequency).toUpperCase();
+                    if (hasLimit) maxRequests = Math.max(0, Number(cfg.attendanceRegularisationTimes) || 0);
+                } catch {}
+
+                if (hasLimit) {
+                    const bucket = regDate || new Date();
+                    let periodStart;
+                    let periodEnd;
+                    let periodLabel = 'month';
+                    if (period === 'WEEK' || period === 'WEEKLY') {
+                        const day = bucket.getDay();
+                        const diff = (day + 6) % 7;
+                        periodStart = new Date(bucket); periodStart.setDate(bucket.getDate() - diff); periodStart.setHours(0,0,0,0);
+                        periodEnd = new Date(periodStart); periodEnd.setDate(periodStart.getDate() + 7); periodEnd.setHours(0,0,0,0);
+                        periodLabel = 'week';
+                    } else if (period === 'YEAR' || period === 'YEARLY') {
+                        periodStart = new Date(bucket.getFullYear(), 0, 1);
+                        periodEnd = new Date(bucket.getFullYear() + 1, 0, 1);
+                        periodLabel = 'year';
+                    } else {
+                        periodStart = new Date(bucket.getFullYear(), bucket.getMonth(), 1);
+                        periodEnd = new Date(bucket.getFullYear(), bucket.getMonth() + 1, 1);
+                        periodLabel = 'month';
+                    }
+                    const usedCount = await prisma.attendanceRegularisation.count({
+                        where: {
+                            deletedAt: null,
+                            organizationId: organization_id,
+                            employeeId: employee_id,
+                            status: { in: ['PENDING', 'APPROVED'] },
+                            date: { gte: periodStart, lt: periodEnd },
+                        },
                     });
+                    if (usedCount >= maxRequests) {
+                        return cb({
+                            code: grpc.status.FAILED_PRECONDITION,
+                            message: `${maxRequests} regularization(s) already done for this ${periodLabel}. You cannot submit more this ${periodLabel}.`,
+                        });
+                    }
                 }
             }
 
@@ -346,13 +351,32 @@ const impl = {
             if (!organization_id || !employee_id) return cb({ code: grpc.status.INVALID_ARGUMENT, message: 'organization_id and employee_id required' });
             const base = month && /^\d{4}-\d{2}$/.test(month) ? new Date(`${month}-01T00:00:00`) : new Date();
             const { periodStart, periodEnd } = getMonthRange(base);
-            const policy = await getAttendancePolicy(organization_id);
-            const maxRequests = policy?.maxRegularisationRequests != null ? policy.maxRegularisationRequests : 3;
-            // Count by the attendance/regularisation date (not createdAt) so Nov requests count against Nov, not Dec.
+
+            // Prefer TTP regularisation config (UI source of truth); fallback to attendance policy.
+            let maxRequests = 3;
+            let hasLimit = true;
+            try {
+                const ttp = await prisma.timeTrackingPolicies.findFirst({ where: { organizationId: organization_id, deletedAt: null, isDefault: true } });
+                const cfg = ttp?.regularisationConfig && typeof ttp.regularisationConfig === 'object' ? ttp.regularisationConfig : {};
+                const freq = String(cfg.attendanceRegularisationFrequency || 'Month').toUpperCase();
+                hasLimit = cfg.attendanceRegularisationFrequencyEnabled === true;
+                if (hasLimit) maxRequests = Math.max(0, Number(cfg.attendanceRegularisationTimes) || 0);
+                // This endpoint is month-based; if TTP is month, use its limit. Otherwise fallback below.
+                if (!(freq === 'MONTH' || freq === 'MONTHLY')) {
+                    const policy = await getAttendancePolicy(organization_id);
+                    maxRequests = policy?.maxRegularisationRequests != null ? policy.maxRegularisationRequests : maxRequests;
+                }
+            } catch {
+                const policy = await getAttendancePolicy(organization_id);
+                maxRequests = policy?.maxRegularisationRequests != null ? policy.maxRegularisationRequests : 3;
+            }
+
+            // Count by attendance/regularisation date (not createdAt).
             const usedCount = await prisma.attendanceRegularisation.count({
                 where: { deletedAt: null, organizationId: organization_id, employeeId: employee_id, status: { in: ['PENDING', 'APPROVED'] }, date: { gte: periodStart, lte: periodEnd } },
             });
-            cb(null, { used: usedCount, max: maxRequests, remaining: Math.max(0, maxRequests - usedCount), period: `${periodStart.getFullYear()}-${String(periodStart.getMonth()+1).padStart(2,'0')}` });
+            const remaining = hasLimit ? Math.max(0, maxRequests - usedCount) : 999;
+            cb(null, { used: usedCount, max: hasLimit ? maxRequests : 0, remaining, period: `${periodStart.getFullYear()}-${String(periodStart.getMonth()+1).padStart(2,'0')}` });
         } catch (e) { cb({ code: grpc.status.INTERNAL, message: e.message }); }
     },
 

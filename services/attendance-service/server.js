@@ -561,13 +561,20 @@ function mapAttendanceToProto(att) {
       updatedAt: e.updatedAt ? formatDateTime(e.updatedAt) : '',
       deletedAt: e.deletedAt ? formatDateTime(e.deletedAt) : '',
     })),
-    employee: att.employee && {
-      id: att.employee.id,
-      first_name: att.employee.firstName,
-      last_name: att.employee.lastName,
-      email: att.employee.email,
-      phone: att.employee.phone,
-    },
+    employee: att.employee && (() => {
+      const dept = att.employee.departmentAssignments?.[0]?.department;
+      const deptName = dept?.parent?.name || dept?.name || '';
+      const subDeptName = dept?.parent?.name ? (dept?.name || '') : '';
+      return {
+        id: att.employee.id,
+        first_name: att.employee.firstName,
+        last_name: att.employee.lastName,
+        email: att.employee.email,
+        phone: att.employee.phone,
+        department_name: deptName,
+        sub_department_name: subDeptName,
+      };
+    })(),
     organization: att.employee && {
       id: att.organization.id,
       name: att.organization.name,
@@ -1482,7 +1489,15 @@ const impl = {
         },
         include: {
           logs: true,
-          employee: true,
+          employee: {
+            include: {
+              departmentAssignments: {
+                where: { deletedAt: null },
+                include: { department: { select: { name: true, parent: { select: { name: true } } } } },
+                take: 1,
+              },
+            },
+          },
           organization: true,
         },
         orderBy: { date: "asc" }
