@@ -216,6 +216,7 @@ message PayrollCalculation {
     double adjustment_for_leaves = 15;
 
     repeated SalaryComponentDetail salary_components = 16;
+    double penalization_deduction = 17;
 }
 
 message CalculatePayrollResponse {

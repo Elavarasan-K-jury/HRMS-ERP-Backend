@@ -40,7 +40,7 @@ export default function registerApprovalRoutes({ openapi }) {
     .object({
       organization_id: objectIdSchema,
       name: z.string().min(1).optional().default(''),
-      entity_type: z.enum(['LEAVE', 'REGULARISATION', 'WORKDAY', 'EXIT']),
+      entity_type: z.enum(['LEAVE', 'REGULARISATION', 'WORKDAY', 'EXIT', 'COMP_OFF']),
       levels: z.array(flowLevelSchema).min(1),
     })
     .strict();
@@ -145,7 +145,7 @@ export default function registerApprovalRoutes({ openapi }) {
       request: {
         query: z.object({
           organization_id: objectIdSchema.optional(),
-          entity_type: z.enum(['LEAVE', 'REGULARISATION', 'WORKDAY', 'EXIT']).optional(),
+          entity_type: z.enum(['LEAVE', 'REGULARISATION', 'WORKDAY', 'EXIT', 'COMP_OFF']).optional(),
         }),
       },
       responses: { 200: {} },
@@ -271,7 +271,7 @@ export default function registerApprovalRoutes({ openapi }) {
     .object({
       organization_id: objectIdSchema,
       entity_id: objectIdSchema,
-      entity_type: z.enum(['LEAVE', 'REGULARISATION', 'WORKDAY', 'EXIT']),
+      entity_type: z.enum(['LEAVE', 'REGULARISATION', 'WORKDAY', 'EXIT', 'COMP_OFF']),
       employee_id: objectIdSchema,
     })
     .strict();
@@ -341,6 +341,7 @@ export default function registerApprovalRoutes({ openapi }) {
           approver_id: objectIdSchema.optional(),
           page: z.string().transform(Number).default('1'),
           limit: z.string().transform(Number).default('10'),
+          status: z.string().optional(),
         }),
       },
       responses: { 200: {} },
@@ -354,6 +355,7 @@ export default function registerApprovalRoutes({ openapi }) {
           approver_id: q.approver_id ?? '',
           page: q.page,
           limit: q.limit,
+          status: q.status ?? '',
         };
 
         const res = await new Promise((resolve, reject) => {
@@ -469,10 +471,10 @@ export default function registerApprovalRoutes({ openapi }) {
             400
           );
         }
-        if (error.code === grpc.status.NOT_FOUND) {
-          return c.json({ error: error.message }, 404);
-        }
-        return c.json({ error: error.message }, 500);
+        if (error.code === grpc.status.NOT_FOUND) return c.json({ error: error.message }, 404);
+        if (error.code === grpc.status.PERMISSION_DENIED) return c.json({ error: error.message, message: error.message }, 403);
+        if (error.code === grpc.status.INVALID_ARGUMENT) return c.json({ error: error.message, message: error.message }, 400);
+        return c.json({ error: error.message, message: error.message }, 500);
       }
     }
   );
@@ -534,10 +536,10 @@ export default function registerApprovalRoutes({ openapi }) {
             400
           );
         }
-        if (error.code === grpc.status.NOT_FOUND) {
-          return c.json({ error: error.message }, 404);
-        }
-        return c.json({ error: error.message }, 500);
+        if (error.code === grpc.status.NOT_FOUND) return c.json({ error: error.message }, 404);
+        if (error.code === grpc.status.PERMISSION_DENIED) return c.json({ error: error.message, message: error.message }, 403);
+        if (error.code === grpc.status.INVALID_ARGUMENT) return c.json({ error: error.message, message: error.message }, 400);
+        return c.json({ error: error.message, message: error.message }, 500);
       }
     }
   );

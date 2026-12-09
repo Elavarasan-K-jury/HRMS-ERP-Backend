@@ -1,0 +1,116 @@
+syntax = "proto3";
+
+package penalization_policy;
+
+service PenalizationPolicyService {
+  rpc CreatePenalizationPolicy (CreatePenalizationPolicyRequest) returns (PenalizationPolicyResponse);
+  rpc UpdatePenalizationPolicy (UpdatePenalizationPolicyRequest) returns (PenalizationPolicyResponse);
+  rpc GetPenalizationPolicy    (GetPenalizationPolicyRequest)    returns (PenalizationPolicyResponse);
+  rpc ListPenalizationPolicies (ListPenalizationPoliciesRequest) returns (ListPenalizationPoliciesResponse);
+  rpc ArchivePenalizationPolicy (ArchivePenalizationPolicyRequest) returns (PenalizationPolicyResponse);
+
+  rpc AssignPenalizationPolicy (AssignPenalizationPolicyRequest) returns (AssignPenalizationPolicyResponse);
+  rpc BulkAssignPenalizationPolicy (BulkAssignPenalizationPolicyRequest) returns (BulkAssignPenalizationPolicyResponse);
+  rpc ListPenalizationPolicyAssignments (ListPenalizationPolicyAssignmentsRequest) returns (ListPenalizationPolicyAssignmentsResponse);
+  rpc EvaluatePenalization (EvaluatePenalizationRequest) returns (EvaluatePenalizationResponse);
+}
+
+message PenalizationPolicy {
+  string id = 1;
+  string organization_id = 2;
+  string name = 3;
+  string description = 4;
+  string status = 5; // DRAFT | ACTIVE | ARCHIVED
+  bool is_default = 6;
+  string effective_from = 7; // YYYY-MM-DD
+  string deduction_mode = 8; // LOSS_OF_PAY | PAID_LEAVE
+  int32 buffer_days = 9;
+  repeated string reasons = 10;
+  string rules_json = 11;
+  bool is_active = 12;
+  string created_at = 13;
+  string updated_at = 14;
+}
+
+message CreatePenalizationPolicyRequest {
+  string organization_id = 1;
+  string name = 2;
+  string description = 3;
+  string status = 4;
+  bool is_default = 5;
+  string effective_from = 6;
+  string deduction_mode = 7;
+  int32 buffer_days = 8;
+  repeated string reasons = 9;
+  string rules_json = 10;
+  bool is_active = 11;
+}
+
+message UpdatePenalizationPolicyRequest {
+  string policy_id = 1;
+  string organization_id = 2;
+  string name = 3;
+  string description = 4;
+  string status = 5;
+  bool is_default = 6;
+  string effective_from = 7;
+  string deduction_mode = 8;
+  int32 buffer_days = 9;
+  repeated string reasons = 10;
+  string rules_json = 11;
+  bool is_active = 12;
+}
+
+message GetPenalizationPolicyRequest { string policy_id = 1; string organization_id = 2; }
+message ArchivePenalizationPolicyRequest { string policy_id = 1; string organization_id = 2; }
+message ListPenalizationPoliciesRequest { string organization_id = 1; }
+
+message PenalizationPolicyResponse { PenalizationPolicy policy = 1; string message = 2; bool success = 3; }
+message ListPenalizationPoliciesResponse { repeated PenalizationPolicy policies = 1; string message = 2; bool success = 3; }
+
+message PenalizationPolicyAssignment {
+  string id = 1;
+  string organization_id = 2;
+  string policy_id = 3;
+  string employee_id = 4;
+  string effective_from = 5;
+  string effective_to = 6;
+  string created_at = 7;
+  string updated_at = 8;
+}
+
+message AssignPenalizationPolicyRequest {
+  string organization_id = 1;
+  string employee_id = 2;
+  string policy_id = 3;
+  string effective_from = 4;
+  string effective_to = 5;
+}
+
+message AssignPenalizationPolicyResponse { PenalizationPolicyAssignment assignment = 1; string message = 2; bool success = 3; }
+
+message BulkAssignPenalizationPolicyRequest {
+  string organization_id = 1;
+  string policy_id = 2;
+  repeated string employee_ids = 3;
+  string effective_from = 4;
+  string effective_to = 5;
+}
+
+message BulkAssignPenalizationPolicyResponse { int32 assigned_count = 1; string message = 2; bool success = 3; }
+
+message ListPenalizationPolicyAssignmentsRequest { string organization_id = 1; string policy_id = 2; string employee_id = 3; }
+message ListPenalizationPolicyAssignmentsResponse { repeated PenalizationPolicyAssignment assignments = 1; string message = 2; bool success = 3; }
+
+message EvaluatePenalizationRequest {
+  string organization_id = 1;
+  string employee_id = 2; // optional; if empty evaluate all employees in org
+  string month = 3; // YYYY-MM
+}
+
+message EvaluatePenalizationResponse {
+  int32 evaluated = 1;
+  int32 penalized = 2;
+  string message = 3;
+  bool success = 4;
+}

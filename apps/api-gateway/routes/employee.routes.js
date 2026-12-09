@@ -1003,7 +1003,11 @@ export default function registerEmployeeRoutes(app) {
                 user: response.user
             }, 200);
         } catch (error) {
-            return c.json({ error: error.message }, error.code === 5 ? 404 : 500);
+            // See admin verify-token: auth failures must be 401 so the portal
+            // sends the user to login instead of showing a server-outage error.
+            const code = error?.code;
+            const status = code === 7 || code === 16 ? 401 : code === 5 ? 404 : code === 14 ? 503 : 500;
+            return c.json({ error: error.message }, status);
         }
     });
 

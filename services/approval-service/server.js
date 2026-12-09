@@ -102,13 +102,23 @@ function mapRegularisationEntity(reg) {
   if (!reg) return {};
   return {
     id: reg.id,
-    organization_id: reg.attendance?.organizationId ?? '',
+    organization_id: reg.attendance?.organizationId ?? reg.organizationId ?? '',
     employee_id: reg.employeeId,
     attendance_id: reg.attendanceId,
-    date: reg.attendance?.date?.toISOString() ?? '',
-    reason: reg.reason,
-    status: reg.status,
+    date: reg.attendance?.date?.toISOString() ?? reg.date?.toISOString?.() ?? '',
+    type: reg.type ?? '',
+    requested_in_time: reg.requestedInTime?.toISOString?.() ?? '',
+    requested_out_time: reg.requestedOutTime?.toISOString?.() ?? '',
+    reason: reg.reason ?? '',
+    status: reg.status ?? '',
   };
+}
+
+function workdayDayKey(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function mapWorkdayEntity(w) {
@@ -118,12 +128,33 @@ function mapWorkdayEntity(w) {
     organization_id: w.organizationId,
     employee_id: w.employeeId,
     type: w.type,
-    start_date: w.startDate?.toISOString() ?? '',
-    end_date: w.endDate?.toISOString() ?? '',
+    start_date: workdayDayKey(w.startDate),
+    end_date: workdayDayKey(w.endDate),
     start_time: w.startTime?.toISOString() ?? '',
     end_time: w.endTime?.toISOString() ?? '',
     reason: w.reason ?? '',
     status: w.status,
+    duration: w.duration ?? 'FULL_DAY',
+    half_day_session: w.halfDaySession ?? '',
+    purpose: w.purpose ?? '',
+    location: w.location ?? '',
+    partial_day_type: w.partialDayType ?? '',
+    partial_minutes: Number(w.partialMinutes || 0),
+  };
+}
+
+function mapCompOffEntity(c) {
+  if (!c) return {};
+  return {
+    id: c.id,
+    organization_id: c.organizationId ?? '',
+    employee_id: c.employeeId ?? '',
+    worked_date: c.workedDate?.toISOString?.() ?? '',
+    requested_date: c.requestedDate?.toISOString?.() ?? '',
+    days: Number(c.days ?? 1),
+    reason: c.reason ?? '',
+    status: c.status ?? '',
+    expires_at: c.expiresAt?.toISOString?.() ?? '',
   };
 }
 
@@ -151,6 +182,7 @@ function mapInstance(instance, org, employee, entityData, logsMapped) {
   const regularisation =
     entityType === 'REGULARISATION' ? mapRegularisationEntity(entityData) : {};
   const workday = entityType === 'WORKDAY' ? mapWorkdayEntity(entityData) : {};
+  const compOff = entityType === 'COMP_OFF' ? mapCompOffEntity(entityData) : {};
 
   return {
     id: instance.id,
@@ -167,6 +199,7 @@ function mapInstance(instance, org, employee, entityData, logsMapped) {
     leave,
     regularisation,
     workday,
+    comp_off: compOff,
     logs: logsMapped,
   };
 }
@@ -258,6 +291,12 @@ async function loadEntityWithIncludes(entityType, entityId) {
 
   if (entityType === 'WORKDAY') {
     return prisma.workdayRequests.findFirst({
+      where: { id: entityId },
+    });
+  }
+
+  if (entityType === 'COMP_OFF') {
+    return prisma.compOffRequest.findFirst({
       where: { id: entityId },
     });
   }
@@ -745,19 +784,25 @@ const instanceImpl = {
 
       if (instance.entityType === 'LEAVE') {
         entity = await prisma.leaveRequests.findFirst({
-          where: { deletedAt: null, id: instance.entityId },
+          where: { id: instance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
       } else if (instance.entityType === 'REGULARISATION') {
         entity = await prisma.attendanceRegularisation.findFirst({
-          where: { deletedAt: null, id: instance.entityId },
+          where: { id: instance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
       } else if (instance.entityType === 'WORKDAY') {
         entity = await prisma.workdayRequests.findFirst({
-          where: { deletedAt: null, id: instance.entityId },
+          where: { id: instance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
+          include: { employee: true },
+        });
+        employeeId = entity?.employeeId ?? null;
+      } else if (instance.entityType === 'COMP_OFF') {
+        entity = await prisma.compOffRequest.findFirst({
+          where: { id: instance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
@@ -828,12 +873,16 @@ const instanceImpl = {
         });
       }
 
-      // Verify caller is an assigned approver for the CURRENT level
+      // Verify caller is an assigned approver for the CURRENT level, or an org admin override
       const currentLevel = instance.currentLevel;
       const levels = flow.levels || [];
       const maxLevel = levels.reduce((m, l) => Math.max(m, l.level), 0);
 
-      const authorized = await isApproverForLevel(flow.id, currentLevel, approver_id);
+      let authorized = await isApproverForLevel(flow.id, currentLevel, approver_id);
+      if (!authorized) {
+        const adminOverride = await prisma.admins.findFirst({ where: { id: approver_id }, select: { id: true } });
+        authorized = !!adminOverride;
+      }
       if (!authorized) {
         return callback({
           code: grpc.status.PERMISSION_DENIED,
@@ -894,6 +943,12 @@ const instanceImpl = {
 
       // Publish completion event on final status (COMPLETED or REJECTED)
       if (newStatus === 'COMPLETED' || newStatus === 'REJECTED') {
+        if (updatedInstance.entityType === 'COMP_OFF') {
+          const coStatus = newStatus === 'COMPLETED' ? 'APPROVED' : 'REJECTED'
+          const coData = { status: coStatus }
+          if (coStatus === 'APPROVED') { const exp = new Date(); exp.setDate(exp.getDate() + 30); coData.expiresAt = exp }
+          await prisma.compOffRequest.update({ where: { id: updatedInstance.entityId }, data: coData }).catch((e) => console.error('[approval-service] comp off status update failed', e.message))
+        }
         await publishCompletionEvent(updatedInstance, newStatus);
       }
 
@@ -907,19 +962,31 @@ const instanceImpl = {
 
       if (updatedInstance.entityType === 'LEAVE') {
         entity = await prisma.leaveRequests.findFirst({
-          where: { deletedAt: null, id: updatedInstance.entityId },
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
       } else if (updatedInstance.entityType === 'REGULARISATION') {
         entity = await prisma.attendanceRegularisation.findFirst({
-          where: { deletedAt: null, id: updatedInstance.entityId },
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
       } else if (updatedInstance.entityType === 'WORKDAY') {
         entity = await prisma.workdayRequests.findFirst({
-          where: { deletedAt: null, id: updatedInstance.entityId },
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
+          include: { employee: true },
+        });
+        employeeId = entity?.employeeId ?? null;
+      } else if (updatedInstance.entityType === 'COMP_OFF') {
+        entity = await prisma.compOffRequest.findFirst({
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
+          include: { employee: true },
+        });
+        employeeId = entity?.employeeId ?? null;
+      } else if (updatedInstance.entityType === 'COMP_OFF') {
+        entity = await prisma.compOffRequest.findFirst({
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
@@ -980,7 +1047,7 @@ const instanceImpl = {
         });
       }
 
-      // Verify caller is an assigned approver for the CURRENT level
+      // Verify caller is an assigned approver for the CURRENT level, or an org admin override
       const flow = await prisma.approvalFlows.findFirst({
         where: { deletedAt: null, id: instance.flowId },
         include: {
@@ -998,7 +1065,11 @@ const instanceImpl = {
         });
       }
 
-      const authorized = await isApproverForLevel(flow.id, instance.currentLevel, approver_id);
+      let authorized = await isApproverForLevel(flow.id, instance.currentLevel, approver_id);
+      if (!authorized) {
+        const adminOverride = await prisma.admins.findFirst({ where: { id: approver_id }, select: { id: true } });
+        authorized = !!adminOverride;
+      }
       if (!authorized) {
         return callback({
           code: grpc.status.PERMISSION_DENIED,
@@ -1027,6 +1098,9 @@ const instanceImpl = {
       });
 
       // Publish completion event on rejection
+      if (updatedInstance.entityType === 'COMP_OFF') {
+        await prisma.compOffRequest.update({ where: { id: updatedInstance.entityId }, data: { status: 'REJECTED' } }).catch((e) => console.error('[approval-service] comp off reject update failed', e.message))
+      }
       await publishCompletionEvent(updatedInstance, 'REJECTED');
 
       const org = await prisma.organizations.findFirst({
@@ -1038,19 +1112,19 @@ const instanceImpl = {
 
       if (updatedInstance.entityType === 'LEAVE') {
         entity = await prisma.leaveRequests.findFirst({
-          where: { deletedAt: null, id: updatedInstance.entityId },
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
       } else if (updatedInstance.entityType === 'REGULARISATION') {
         entity = await prisma.attendanceRegularisation.findFirst({
-          where: { deletedAt: null, id: updatedInstance.entityId },
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
       } else if (updatedInstance.entityType === 'WORKDAY') {
         entity = await prisma.workdayRequests.findFirst({
-          where: { deletedAt: null, id: updatedInstance.entityId },
+          where: { id: updatedInstance.entityId, OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] },
           include: { employee: true },
         });
         employeeId = entity?.employeeId ?? null;
@@ -1098,14 +1172,18 @@ const instanceImpl = {
         approver_id,
         page = 1,
         limit = 10,
+        status = '',
       } = call.request;
 
       const skip = (page - 1) * limit;
 
-      // We consider pending = status PENDING or IN_PROGRESS
+      const statusFilter = String(status || '')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
       const whereInstance = {
         ...(organization_id ? { organizationId: organization_id } : {}),
-        status: { in: ['PENDING', 'IN_PROGRESS'] },
+        status: statusFilter.length ? { in: statusFilter } : { in: ['PENDING', 'IN_PROGRESS'] },
       };
 
       const total = await prisma.approvalInstance.count({ where: whereInstance });
@@ -1129,27 +1207,38 @@ const instanceImpl = {
       const entityEmployeeMap = new Map();
       const entityDataMap = new Map();
 
+      // Batch-load entities by type instead of querying per instance (avoids
+      // N+1 round-trips which made this endpoint take >15s for ~50 instances).
+      const instancesByType = new Map();
       for (const inst of instances) {
-        const entityData = await loadEntityWithIncludes(inst.entityType, inst.entityId);
-        entityDataMap.set(inst.id, entityData);
-
-        if (inst.entityType === 'LEAVE') {
-          const leave = await prisma.leaveRequests.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (leave) entityEmployeeMap.set(inst.id, leave.employeeId);
-        } else if (inst.entityType === 'REGULARISATION') {
-          const reg = await prisma.attendanceRegularisation.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (reg) entityEmployeeMap.set(inst.id, reg.employeeId);
-        } else if (inst.entityType === 'WORKDAY') {
-          const wr = await prisma.workdayRequests.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (wr) entityEmployeeMap.set(inst.id, wr.employeeId);
-        }
+        const type = String(inst.entityType || '').toUpperCase();
+        if (!instancesByType.has(type)) instancesByType.set(type, []);
+        instancesByType.get(type).push(inst);
       }
+
+      const loadEntityBatch = async (type, model, include) => {
+        const list = instancesByType.get(type) || [];
+        if (!list.length) return;
+        const ids = list
+          .map((i) => i.entityId)
+          .filter((id) => isObjectId(id));
+        if (!ids.length) return;
+        const rows = await model.findMany({
+          where: { id: { in: [...new Set(ids)] } },
+          ...(include ? { include } : {}),
+        });
+        const byId = new Map(rows.map((r) => [r.id, r]));
+        for (const inst of list) {
+          const row = byId.get(inst.entityId) || null;
+          entityDataMap.set(inst.id, row);
+          if (row?.employeeId) entityEmployeeMap.set(inst.id, row.employeeId);
+        }
+      };
+
+      await loadEntityBatch('LEAVE', prisma.leaveRequests, { leaveType: true });
+      await loadEntityBatch('REGULARISATION', prisma.attendanceRegularisation, { attendance: true });
+      await loadEntityBatch('WORKDAY', prisma.workdayRequests);
+      await loadEntityBatch('COMP_OFF', prisma.compOffRequest);
 
       const employeeIds = Array.from(
         new Set(
@@ -1203,6 +1292,21 @@ const instanceImpl = {
         const empId = entityEmployeeMap.get(inst.id);
         const emp = empId ? empMap.get(empId) : null;
         const entityData = entityDataMap.get(inst.id);
+
+        // Skip stale/orphan approval instances whose underlying entity is missing/soft-deleted.
+        if (!entityData) continue;
+        if (inst.entityType === 'REGULARISATION') {
+          const regStatus = String(entityData.status || '').toUpperCase();
+          if (entityData.deletedAt) continue;
+          // When caller requests specific statuses (history view), allow matching entity statuses.
+          // Default pending view keeps only pending/in-progress regularisations.
+          if (statusFilter.length) {
+            if (!statusFilter.includes(regStatus)) continue;
+          } else if (!['PENDING', 'IN_PROGRESS'].includes(regStatus)) {
+            continue;
+          }
+        }
+
         const logs = logsByInstance.get(inst.id) || [];
         const logsMapped = logs.map((l) => mapLog(l, approverMap));
 
@@ -1271,7 +1375,7 @@ const instanceImpl = {
             continue;
           }
 
-          // Verify caller is an assigned approver for the current level
+          // Verify caller is an assigned approver for the current level, or an org admin override
           const flow = await prisma.approvalFlows.findFirst({
             where: { deletedAt: null, id: instance.flowId },
             include: {
@@ -1285,7 +1389,11 @@ const instanceImpl = {
             continue;
           }
 
-          const authorized = await isApproverForLevel(flow.id, instance.currentLevel, approver_id);
+          let authorized = await isApproverForLevel(flow.id, instance.currentLevel, approver_id);
+          if (!authorized) {
+            const adminOverride = await prisma.admins.findFirst({ where: { id: approver_id }, select: { id: true } });
+            authorized = !!adminOverride;
+          }
           if (!authorized) {
             results.push({ id, success: false, error: 'Not an assigned approver for this level' });
             failedCount++;
@@ -1330,6 +1438,12 @@ const instanceImpl = {
             });
 
             if (newStatus === 'COMPLETED' || newStatus === 'REJECTED') {
+              if (updated.entityType === 'COMP_OFF') {
+                const coStatus = newStatus === 'COMPLETED' ? 'APPROVED' : 'REJECTED'
+                const coData = { status: coStatus }
+                if (coStatus === 'APPROVED') { const exp = new Date(); exp.setDate(exp.getDate() + 30); coData.expiresAt = exp }
+                await prisma.compOffRequest.update({ where: { id: updated.entityId }, data: coData }).catch((e) => console.error('[approval-service] bulk comp off update failed', e.message))
+              }
               await publishCompletionEvent(updated, newStatus);
             }
           } else {
@@ -1351,6 +1465,9 @@ const instanceImpl = {
               data: { status: 'REJECTED' },
             });
 
+            if (updated.entityType === 'COMP_OFF') {
+              await prisma.compOffRequest.update({ where: { id: updated.entityId }, data: { status: 'REJECTED' } }).catch((e) => console.error('[approval-service] bulk comp off reject failed', e.message))
+            }
             await publishCompletionEvent(updated, 'REJECTED');
           }
 

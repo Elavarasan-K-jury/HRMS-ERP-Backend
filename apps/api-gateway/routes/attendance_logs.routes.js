@@ -55,9 +55,23 @@ export default function registerAttendanceLogRoutes({ openapi }) {
       try {
         const query = c.req.valid("query");
 
+        // Employee tokens are locked to their own punch history. A requested
+        // employee_id may only confirm the token identity, never expand it.
+        let employeeId = query.employee_id || "";
+        if (c.get("tokenScope") === "employee") {
+          const tokenEmployeeId = c.get("employeeId");
+          if (employeeId && employeeId !== tokenEmployeeId) {
+            return c.json(
+              { error: "Forbidden: employees may only access their own attendance logs" },
+              403
+            );
+          }
+          employeeId = tokenEmployeeId || "";
+        }
+
         const payload = {
           organization_id: query.organization_id || "",
-          employee_id: query.employee_id || "",
+          employee_id: employeeId,
           attendance_id: query.attendance_id || "",
           date: query.date || "",
         };

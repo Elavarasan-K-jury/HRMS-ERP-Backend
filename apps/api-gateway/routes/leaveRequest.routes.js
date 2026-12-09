@@ -458,11 +458,12 @@ export default function registerLeaveRequestRoutes({ openapi }) {
 ---------------------------------------------------- */
 function handleError(c, error) {
     if (error instanceof ZodError) {
+        const issues = error.issues || error.errors || []
         return c.json(
             {
                 error: "Validation failed",
-                details: error.errors.map((e) => ({
-                    field: e.path.join("."),
+                details: issues.map((e) => ({
+                    field: (e.path || []).join("."),
                     message: e.message
                 }))
             },

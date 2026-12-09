@@ -2,6 +2,37 @@ import { grpc } from '@jury-hrms/proto';
 import { prisma } from '@jury-hrms/db/client.js';
 import { checkFinanceEnabled } from '../helper/checks.js';
 
+async function evaluatePenalizationForEmployee(organizationId, employeeId, start, end) {
+    const assignment = await prisma.penalizationPolicyAssignments.findFirst({
+        where: { organizationId, employeeId, deletedAt: null, effectiveFrom: { lte: end }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: start } }] },
+        orderBy: { effectiveFrom: 'desc' }, include: { policy: true }
+    });
+    const policy = assignment?.policy;
+    if (!policy || policy.deletedAt || policy.status !== 'ACTIVE') return;
+    const rules = policy.rules && typeof policy.rules === 'object' ? policy.rules : {};
+    const deductionMode = policy.deductionMode || 'LOSS_OF_PAY';
+    const attendances = await prisma.attendance.findMany({ where: { organizationId, employeeId, date: { gte: start, lte: end }, deletedAt: null } });
+    for (const att of attendances) {
+        const safeStatuses = ['REGULARISED', 'LEAVE', 'HOLIDAY', 'WEEKLY_OFF', 'PRESENT'];
+        if (safeStatuses.includes(att.status)) {
+            if (att.isPenalized) await prisma.attendance.update({ where: { id: att.id }, data: { isPenalized: false, penaltyDays: null, penaltyReason: null, penaltyType: null } });
+            continue;
+        }
+        let shouldPenalize = false, days = 0, reason = '';
+        const noAtt = rules.NO_ATTENDANCE;
+        if ((att.status === 'ABSENT' || att.status === 'PENDING') && noAtt?.enabled) { shouldPenalize = true; days = Number(noAtt.deductDays) || 1; reason = 'NO_ATTENDANCE'; }
+        const lateRule = rules.LATE_ARRIVAL;
+        if (!shouldPenalize && att.status === 'LATE' && lateRule?.enabled) { shouldPenalize = true; days = Number(lateRule.deductDays) || 0.5; reason = 'LATE_ARRIVAL'; }
+        const whRule = rules.WORK_HOURS_SHORTAGE;
+        if (!shouldPenalize && (att.status === 'HALF_DAY' || att.status === 'LATE') && whRule?.enabled) { shouldPenalize = true; days = Number(whRule.deductDays) || 0.5; reason = 'WORK_HOURS_SHORTAGE'; }
+        if (shouldPenalize) {
+            await prisma.attendance.update({ where: { id: att.id }, data: { isPenalized: true, penaltyDays: days, penaltyReason: reason, penaltyType: deductionMode } });
+        } else if (att.isPenalized) {
+            await prisma.attendance.update({ where: { id: att.id }, data: { isPenalized: false, penaltyDays: null, penaltyReason: null, penaltyType: null } });
+        }
+    }
+}
+
 function getFullMonthAttendance(attendanceArray, year, month) {
     const report = [];
     const daysInMonth = new Date(year, month, 0).getDate();
@@ -85,6 +116,8 @@ function calculateAttendanceSummary(attendanceRecords, startDate, endDate) {
 
         if (status === 'PRESENT' || status === 'P') {
             presentDays++;
+        } else if (status === 'REGULARISED' || status === 'REGULARIZED') {
+            presentDays++; // approved regularisation restores attendance for payroll
         } else if (status === 'ABSENT' || status === 'A') {
             absentDays++;
         } else if (status === 'HALF_DAY' || status === 'HD' || status === 'HALF') {
@@ -92,10 +125,15 @@ function calculateAttendanceSummary(attendanceRecords, startDate, endDate) {
             absentDays = absentDays + 0.5;
         } else if (status === 'LATE' || status === 'L') {
             lateCount++;
+            presentDays++; // worked but late; penalization handled separately
+        } else if (status === 'LEAVE') {
+            // leave handled via leave summary; do not count as absent
         } else if (status === 'HOLIDAY' || status === 'H') {
             holidayCount++;
-        } else if (status === 'WEEKOFF' || status === 'WEEK_OFF' || status === 'W') {
+        } else if (status === 'WEEKOFF' || status === 'WEEKLY_OFF' || status === 'WEEK_OFF' || status === 'W') {
             weekoffCount++;
+        } else if (status === 'PENDING') {
+            absentDays++;
         } else {
             absentDays++;
         }
@@ -322,19 +360,33 @@ export const CalculatePayroll = async (call, callback) => {
             console.log('[CalculatePayroll] Processing:', emp.id, emp.fullName);
             const grossMonthly = activeStructure.inHandMonthly;
 
+            // Auto-evaluate penalization for this employee/month so missed regularization can deduct
+            await evaluatePenalizationForEmployee(organization_id, emp.id, startDate, endDate);
+            const refreshedAttendance = await prisma.attendance.findMany({ where: { employeeId: emp.id, date: { gte: startDate, lte: endDate }, deletedAt: null } });
+            emp.attendance = refreshedAttendance;
+
             const attendanceSummary = calculateAttendanceSummary(emp.attendance || [], startDate, endDate);
             const leaveSummary = calculateLeaveSummary(emp.leaveRequests || [], yearNum, monthNum);
             const expenseSummary = calculateExpenseSummary(emp.MyExpenses || []);
 
             const totalDaysInMonth = new Date(yearNum, monthNum, 0).getDate();
-            const effectivePresentDays = attendanceSummary.present_days + leaveSummary.total_leave_days;
-            const absentDays = Math.max(0, totalDaysInMonth - effectivePresentDays);
+            const effectivePresentDays = Math.min(totalDaysInMonth, attendanceSummary.present_days + leaveSummary.total_leave_days);
+            const absentDays = Math.max(0, totalDaysInMonth - effectivePresentDays - attendanceSummary.holiday_count - attendanceSummary.weekoff_count);
 
-            let deductionForAbsences = 0;
-            if (absentDays > 0 && grossMonthly > 0) {
-                const dailyRate = grossMonthly / totalDaysInMonth;
-                deductionForAbsences = Math.round(absentDays * dailyRate * 100) / 100;
+            const dailyRate = grossMonthly > 0 ? grossMonthly / totalDaysInMonth : 0;
+            let deductionForAbsences = absentDays > 0 ? Math.round(absentDays * dailyRate * 100) / 100 : 0;
+
+            // Penalization: apply marked penalties (e.g. missed regularization / no attendance)
+            // Avoid double-count with absence deduction for ABSENT rows already counted as absent.
+            let penalizationDeduction = 0;
+            const penalizedRecords = (emp.attendance || []).filter(a => a.isPenalized && a.penaltyType === 'LOSS_OF_PAY');
+            for (const rec of penalizedRecords) {
+                const st = String(rec.status || '').toUpperCase();
+                if (st === 'ABSENT' || st === 'A' || st === 'PENDING') continue; // already in absence deduction
+                const days = Number(rec.penaltyDays) || 1;
+                penalizationDeduction += days * dailyRate;
             }
+            penalizationDeduction = Math.round(penalizationDeduction * 100) / 100;
 
             let totalEarnings = 0;
             let totalDeductions = 0;
@@ -403,8 +455,8 @@ export const CalculatePayroll = async (call, callback) => {
             const attendanceRatio = effectiveWorkDays / totalDaysInMonth;
             const proRatedEarnings = totalEarnings * attendanceRatio;
 
-            // Total deductions include both predefined deductions and absence deductions
-            const totalActualDeductions = totalDeductions + deductionForAbsences;
+            // Total deductions include predefined, absence, and penalization deductions
+            const totalActualDeductions = totalDeductions + deductionForAbsences + penalizationDeduction;
 
             const netPay = (grossMonthly - totalActualDeductions) + expenseSummary.total_approved;
             const ctcMonthly = totalEarnings + totalBenefits; // CTC remains based on full salary
@@ -413,11 +465,13 @@ export const CalculatePayroll = async (call, callback) => {
                 employee_id: emp.id,
                 employee_name: emp.fullName || `${emp.firstName} ${emp.lastName}`,
                 employee_code: emp.employeeCode || '',
-                attendance: attendanceSummary,
+                attendance: { ...attendanceSummary, absent_days: absentDays },
                 leave: leaveSummary,
                 expenses: expenseSummary,
                 gross_monthly: Math.round(grossMonthly * 100) / 100,
                 total_earnings: Math.round(proRatedEarnings * 100) / 100,
+                deduction_for_absences: deductionForAbsences,
+                penalization_deduction: penalizationDeduction,
                 total_deductions: Math.round(totalActualDeductions * 100) / 100,
                 total_benefits: Math.round(totalBenefits * 100) / 100,
                 expense_reimbursement: expenseSummary.total_approved,

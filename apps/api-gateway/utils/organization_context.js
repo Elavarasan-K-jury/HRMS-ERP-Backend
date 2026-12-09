@@ -61,6 +61,7 @@ export function requestedOrganization(c) {
         raw =
             c.get("organizationId") ||
             c.req.header("x-org-id") ||
+            c.req.header("x-organization-id") ||
             c.req.header("organizationId") ||
             c.req.header("organization_id") ||
             c.req.query("organization_id") ||
@@ -82,6 +83,7 @@ function requestedOrganizationCandidates(c) {
         values.push(
             c.get("organizationId"),
             c.req.header("x-org-id"),
+            c.req.header("x-organization-id"),
             c.req.header("organizationId"),
             c.req.header("organization_id"),
             c.req.query("organization_id")

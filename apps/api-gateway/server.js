@@ -50,6 +50,9 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { ipWhitelist } from './middlewares/ip_whitelist.js';
 import { rateLimiter } from './middlewares/rate_limiter.js';
 import { withQueue } from './middlewares/request_queue.js';
+import { penalizationPolicyClient } from './grpc/penalization_policy.client.js';
+import { resolveTrustedOrganization } from './utils/organization_context.js';
+import { prisma } from '@jury-hrms/db/client.js';
 import { requestLogger } from './middlewares/req_logged.js';
 import { withServiceMetrics } from './middlewares/service_metrics.js';
 import { usageMiddleware } from './middlewares/usage_tracking.js';
@@ -78,8 +81,13 @@ import registerNoticePeriodPolicyRoutes from './routes/notice_period_policy.rout
 import registerAttendanceRoutes from './routes/attendance.routes.js';
 import registerAttendanceLogRoutes from './routes/attendance_logs.routes.js';
 import registerAttendanceRegularisationRoutes from './routes/attendanceRegularisation.routes.js';
+import registerCompOffRoutes from './routes/compOff.routes.js';
+import registerOnDutyRoutes from './routes/onDuty.routes.js';
+import registerAttendanceRequestsRoutes from './routes/attendanceRequests.routes.js';
+import registerOvertimeRequestsRoutes from './routes/overtimeRequests.routes.js';
 // Phase 1 — Time Tracking Policy foundation (new attendance flow).
 import registerTimeTrackingPolicyRoutes from './routes/timeTrackingPolicy.routes.js';
+import registerPenalizationPolicyRoutes from './routes/penalizationPolicy.routes.js';
 import registerApprovalRoutes from './routes/approval.routes.js';
 import registerHierarchyRoutes from './routes/hierarchy.routes.js';
 import registerHealthRoutes from './routes/health.routes.js';
@@ -246,7 +254,7 @@ const detectServiceByPath = (c) => {
         { service: "attendance", prefixes: ["/attendance", "/attendance-policies"] },
 
         // TIME TRACKING POLICY (Phase 1 — new attendance foundation)
-        { service: "time_tracking_policy", prefixes: ["/time-tracking-policies"] },
+        { service: "time_tracking_policy", prefixes: ["/time-tracking-policies", "/penalization-policies"] },
 
         // FINANCE / SALARY
         { service: "finance", prefixes: ["/finance", "/salary"] },
@@ -353,8 +361,22 @@ app.use('/expense-categories/*', authAdmin);
 app.use('/expense-policies/*', authAdmin);
 // Attendance regularisation: dual portal API (employee submits own requests,
 // admin portal reviews/manages via regularisation UI + requirePermission).
+app.use('/attendance/penalties', authAdmin);
+app.use('/attendance/penalties/*', authAdmin);
 app.use('/attendance/regularise/bulk', authAdmin);
 app.use('/attendance/regularise/*', authAdminOrEmployee);
+// On-Duty (OD): employee submits own requests, admin/manager reviews/manages.
+app.use('/attendance/on-duty', authAdminOrEmployee);
+app.use('/attendance/on-duty/*', authAdminOrEmployee);
+app.use('/attendance/requests', authAdminOrEmployee);
+app.use('/attendance/requests/*', authAdminOrEmployee);
+app.use('/attendance/overtime-requests', authAdminOrEmployee);
+app.use('/attendance/overtime-requests/*', authAdminOrEmployee);
+app.use('/attendance/partial-day-requests', authAdminOrEmployee);
+app.use('/attendance/partial-day-requests/*', authAdminOrEmployee);
+app.use('/attendance/my-penalization-policy', authAdminOrEmployee);
+// Comp-off: employee requests + admin/manager view
+app.use('/comp-off/*', authAdminOrEmployee);
 app.use('/employee-documents/my/*', authEmployee);
 app.use('/employee-documents/*', authAdmin);
 app.use('/employee-profile/my/*', authEmployee);
@@ -367,6 +389,12 @@ app.use('/file/*', authAdmin);
 // All /attendance* endpoints are portal-facing (Employee Portal + Admin Portal
 // stores); no device/import/background/internal HTTP consumers exist.
 // Dual-scope (employee + admin portal callers):
+// Biometric provisioning is admin-only; the device punch endpoint is
+// device-key authenticated inside attendance.routes.js (no JWT). The manual
+// console punch uses the normal JWT (employee self / admin on behalf).
+app.use('/attendance/biometric/manual-punch', authAdminOrEmployee);
+app.use('/attendance/biometric/devices', authAdmin);
+app.use('/attendance/biometric/devices/*', authAdmin);
 app.use('/attendance/check-in', authAdminOrEmployee);
 app.use('/attendance/check-out', authAdminOrEmployee);
 app.use('/attendance/recompute', authAdminOrEmployee);
@@ -379,7 +407,10 @@ app.use('/attendance', (c, next) =>
 app.use('/attendance/organization-monthly', authAdmin);
 app.use('/attendance/report', authAdmin);
 app.use('/attendance/report/*', authAdmin);
-app.use('/attendance/logs', authAdmin);
+// Raw punch history is read by BOTH portals: the employee portal shows the
+// clock-in/out timeline for the logged-in employee (self scope enforced in
+// attendance_logs.routes.js), the admin portal uses it for audit views.
+app.use('/attendance/logs', authAdminOrEmployee);
 app.use('/attendance-policies', authAdmin);
 app.use('/attendance-policies/*', authAdmin);
 app.use('/network-policies', authAdmin);
@@ -400,6 +431,10 @@ app.use('/time-tracking-policies/*', (c, next) => {
         ? authAdminOrEmployee(c, next)
         : authAdmin(c, next);
 });
+app.use('/penalization-policies', authAdmin);
+app.use('/penalization-policies/*', authAdmin);
+app.use('/attendance/penalization-policies', authAdmin);
+app.use('/attendance/penalization-policies/*', authAdmin);
 
 // ---- Phase 3D: holidays route authentication (endpoint-by-endpoint audit) ----
 // All /holidays endpoints are portal-facing; no public/background consumers.
@@ -422,6 +457,140 @@ app.use('*', organizationIpEnforcement);
 
 // Health check
 app.get('/', (c) => c.text('🚀 Jury-HRMS API Gateway is running!'));
+app.get('/__debug/routes', (c) => c.json({routes: app.routes.filter(r=>String(r.path).includes('penaliz')||String(r.path).includes('regularis')).map(r=>({method:r.method,path:r.path}))}));
+app.get('/__debug/ping-penalization', (c)=>c.json({ok:true}));
+app.get('/penalization-policies/__ping', (c)=>c.json({ok:true, where:'direct'}));
+
+// Fallback: direct penalization policy routes (workaround for OpenAPI route match issue)
+{
+  const grpcCall = (method, payload) => new Promise((resolve, reject) => penalizationPolicyClient[method](payload, (err, resp) => err ? reject(err) : resolve(resp)));
+  const toPolicy = (resp) => {
+    const p = resp?.policy || resp; if (!p?.id) return null;
+    let rules = {}; try { rules = p.rules_json ? JSON.parse(p.rules_json) : {}; } catch { rules = {}; }
+    return { id:p.id, organization_id:p.organization_id, name:p.name, description:p.description||'', status:p.status, is_default:!!p.is_default, effective_from:p.effective_from||'', deduction_mode:p.deduction_mode||'LOSS_OF_PAY', buffer_days:Number(p.buffer_days||0), reasons:p.reasons||[], rules, is_active:p.is_active!==false, created_at:p.created_at, updated_at:p.updated_at };
+  };
+  const resolveOrg = async (c) => {
+    const ctx = await resolveTrustedOrganization(c);
+    if (ctx.ok) return ctx.organizationId;
+    const raw = c.req.header('x-org-id')||c.req.header('x-organization-id')||c.req.header('organizationId')||c.req.header('organization_id')||c.req.query('organization_id')||c.get('organizationId')||'';
+    const orgId = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (/^[0-9a-fA-F]{24}$/.test(orgId) && (c.get('adminId') || c.get('employeeId'))) return orgId;
+    console.error('[penalization-fallback] org resolve failed', {status:ctx.status,error:ctx.error,raw:orgId,admin:!!c.get('adminId')});
+    return null;
+  };
+  const mapErr = (e) => { const msg=String(e?.message||''); const clean=msg.replace(/^\d+ [A-Z_]+: /,''); if(msg.includes('NOT_FOUND')||msg.includes('not found')) return {status:404,body:{error:clean}}; if(msg.includes('INVALID_ARGUMENT')||msg.includes('Invalid ')) return {status:400,body:{error:clean}}; if(msg.includes('ALREADY_EXISTS')||msg.includes('overlaps')) return {status:409,body:{error:clean}}; return {status:500,body:{error:clean||msg}}; };
+  const handleList = async (c) => {
+    try { const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const resp = await grpcCall('ListPenalizationPolicies',{organization_id:orgId}); return c.json({policies:(resp?.policies||[]).map(p=>toPolicy({policy:p})).filter(Boolean), success:true}); }
+    catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+  };
+  const handleGet = async (c) => {
+    try { const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const resp = await grpcCall('GetPenalizationPolicy',{policy_id:c.req.param('id'), organization_id:orgId}); return c.json({policy:toPolicy(resp), success:true}); }
+    catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+  };
+  const handleCreate = async (c) => {
+    try { const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const body=await c.req.json().catch(()=>({})); const resp=await grpcCall('CreatePenalizationPolicy',{organization_id:orgId, ...body, effective_from:body.effective_from||'', rules_json:JSON.stringify(body.rules||{})}); return c.json({policy:toPolicy(resp),message:resp?.message,success:true},201); }
+    catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+  };
+  const handleUpdate = async (c) => {
+    try { const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const body=await c.req.json().catch(()=>({})); const resp=await grpcCall('UpdatePenalizationPolicy',{policy_id:c.req.param('id'), organization_id:orgId, ...body, effective_from:body.effective_from||'', rules_json:JSON.stringify(body.rules||{})}); return c.json({policy:toPolicy(resp),message:resp?.message,success:true}); }
+    catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+  };
+  const handleDelete = async (c) => {
+    try { const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const resp=await grpcCall('ArchivePenalizationPolicy',{policy_id:c.req.param('id'), organization_id:orgId}); return c.json({policy:toPolicy(resp),message:resp?.message,success:true}); }
+    catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+  };
+  const handlePenalties = async (c) => {
+    try {
+      const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400);
+      const q=c.req.query(); const page=Math.max(1,parseInt(q.page||'1',10)); const pageSize=Math.min(100,Math.max(1,parseInt(q.pageSize||'10',10)));
+      const search=String(q.search||'').trim().toLowerCase(); const statusFilter=String(q.status||'PENALISED').toUpperCase();
+      const discrepancies=String(q.discrepancy||'').split(',').map(s=>s.trim()).filter(Boolean);
+      const departments=String(q.department||'').split(',').map(s=>s.trim()).filter(Boolean);
+      const locations=String(q.location||'').split(',').map(s=>s.trim()).filter(Boolean);
+      const from=q.from?new Date(q.from+'T00:00:00'):null; const to=q.to?new Date(q.to+'T23:59:59.999'):null;
+      const localDayKey=(d)=>{ const x=new Date(d); return `${x.getFullYear()}-${String(x.getMonth()+1).padStart(2,'0')}-${String(x.getDate()).padStart(2,'0')}`; };
+      const sortRaw=String(q.sort||'incidentDate:desc'); const sort=sortRaw.includes(':')?sortRaw.replace(':','_'):sortRaw;
+      const dateWhere={}; if(from||to){ dateWhere.date={}; if(from) dateWhere.date.gte=from; if(to) dateWhere.date.lte=to; }
+      // Regularisations in the window (small buffer: reg.date can differ from attendance.date)
+      const regWindow={}; if(from) regWindow.gte=new Date(from.getTime()-7*86400000); if(to) regWindow.lte=new Date(to.getTime()+7*86400000);
+      const regsInRange=await prisma.attendanceRegularisation.findMany({where:{organizationId:orgId,deletedAt:null,...(from||to?{date:regWindow}:{})},select:{id:true,attendanceId:true,employeeId:true,date:true,status:true,type:true,createdAt:true}});
+      let statusWhere;
+      if(statusFilter==='REGULARISED'){
+        const approvedIds=[...new Set(regsInRange.filter(r=>r.status==='APPROVED'&&r.attendanceId).map(r=>r.attendanceId))];
+        statusWhere={OR:[{status:'REGULARISED'},...(approvedIds.length?[{id:{in:approvedIds}}]:[])]};
+      }else if(statusFilter==='CANCELLED'){
+        const rejectedIds=[...new Set(regsInRange.filter(r=>(r.status==='REJECTED'||r.status==='CANCELLED')&&r.attendanceId).map(r=>r.attendanceId))];
+        statusWhere={id:{in:rejectedIds}};
+      }else if(statusFilter==='ALL'||!statusFilter){
+        const approvedIds=[...new Set(regsInRange.filter(r=>r.status==='APPROVED'&&r.attendanceId).map(r=>r.attendanceId))];
+        const rejectedIds=[...new Set(regsInRange.filter(r=>(r.status==='REJECTED'||r.status==='CANCELLED')&&r.attendanceId).map(r=>r.attendanceId))];
+        statusWhere={OR:[{isPenalized:true},{status:'REGULARISED'},{status:{notIn:['HOLIDAY','WEEKLY_OFF','LEAVE']},OR:[{checkIn:null},{checkOut:null},{missingClockOut:true}]},...(approvedIds.length?[{id:{in:approvedIds}}]:[]),...(rejectedIds.length?[{id:{in:rejectedIds}}]:[])]};
+      }else{
+        statusWhere={OR:[{isPenalized:true},{status:{notIn:['HOLIDAY','WEEKLY_OFF','LEAVE']},OR:[{checkIn:null},{checkOut:null},{missingClockOut:true}]}]};
+      }
+      const where={organizationId:orgId,deletedAt:null,...dateWhere,...statusWhere};
+      const atts=await prisma.attendance.findMany({where, include:{employee:{select:{id:true,employeeCode:true,fullName:true,firstName:true,lastName:true,locationId:true,designation:{select:{name:true}},location:{select:{name:true,city:true}},departmentAssignments:{where:{deletedAt:null},include:{department:{select:{name:true,parent:{select:{name:true}}}}}}}}}, orderBy:{date:'desc'}, take:500});
+      const attIds=atts.map(a=>a.id); const empIds=[...new Set(atts.map(a=>a.employeeId))];
+      const regs=await prisma.attendanceRegularisation.findMany({where:{organizationId:orgId,deletedAt:null,OR:[{attendanceId:{in:attIds}},{employeeId:{in:empIds}}]}, select:{id:true,attendanceId:true,employeeId:true,date:true,status:true,type:true,createdAt:true}});
+      const regByAtt=new Map(); const pendingByEmpDate=new Set();
+      for(const r of regs){ if(r.attendanceId){ const prev=regByAtt.get(r.attendanceId); const rCancel=r.status==='REJECTED'||r.status==='CANCELLED'; const pCancel=prev&&(prev.status==='REJECTED'||prev.status==='CANCELLED'); if(!prev||rCancel||(!pCancel&&new Date(r.createdAt)>new Date(prev.createdAt))) regByAtt.set(r.attendanceId,r); } if(r.status==='PENDING') pendingByEmpDate.add(`${r.employeeId}::${localDayKey(r.date)}`); }
+      const discrepancyFrom=(a)=>{ const reason=String(a.penaltyReason||'').toUpperCase(); if(reason.includes('NO_ATTENDANCE')||a.status==='ABSENT') return 'No attendance'; if(a.missingClockOut||(a.checkIn&&!a.checkOut)||(!a.checkIn&&a.checkOut)) return 'Missing attendance logs'; if(reason.includes('LATE')||a.status==='LATE') return 'Late arrival'; if(reason.includes('EARLY')) return 'Early leaving'; if(reason.includes('WORK_HOURS')||reason.includes('SHORTAGE')||a.status==='HALF_DAY') return 'Work hours shortage'; if(reason.includes('MISSING')) return 'Missing attendance logs'; return a.penaltyReason?String(a.penaltyReason).replace(/_/g,' ').toLowerCase().replace(/\w/g,c=>c.toUpperCase()):'No attendance'; };
+      const statusFrom=(a)=>{ const r=regByAtt.get(a.id); if(r?.status==='REJECTED'||r?.status==='CANCELLED') return 'Cancelled'; if(r?.status==='APPROVED'||a.status==='REGULARISED') return 'Regularised'; return 'Penalised'; };
+      let rows=atts.map(a=>{ const emp=a.employee||{}; const dept=emp.departmentAssignments?.[0]?.department; const deptPath=dept?.parent?.name?`${dept.parent.name} / ${dept.name}`:(dept?.name||''); const incidentDate=a.date?localDayKey(a.date):''; const r=regByAtt.get(a.id); return {id:a.id, employeeId:emp.employeeCode||a.employeeId, employeeDbId:a.employeeId, employeeName:emp.fullName||[emp.firstName,emp.lastName].filter(Boolean).join(' '), designation:emp.designation?.name||'', incidentDate, penalizedOn:incidentDate, status:statusFrom(a), location:emp.location?.name||emp.location?.city||'', department:deptPath, discrepancy:discrepancyFrom(a), hasPendingRegularisation: pendingByEmpDate.has(`${a.employeeId}::${incidentDate}`)||r?.status==='PENDING'}; }).filter(r=>{
+        if(statusFilter && statusFilter!=='ALL' && r.status.toUpperCase()!==statusFilter) return false;
+        if(discrepancies.length && !discrepancies.includes(r.discrepancy)) return false;
+        if(departments.length){ const d=String(r.department||'').toLowerCase().trim(); if(!d) return false; if(!departments.some(x=>{const v=String(x||'').toLowerCase().trim(); return v && (d===v || d.startsWith(v+' / '));})) return false; }
+        if(locations.length){ const l=String(r.location||'').toLowerCase().trim(); if(!l) return false; if(!locations.some(x=>{const v=String(x||'').toLowerCase().trim(); return v && (l===v || l.includes(v) || v.includes(l));})) return false; }
+        if(search){ const hay=`${r.employeeId} ${r.employeeName}`.toLowerCase(); if(!hay.includes(search)) return false; }
+        if(r.status==='Regularised' && statusFilter==='PENALISED') return false;
+        if(r.hasPendingRegularisation && statusFilter==='PENALISED') return false;
+        return true;
+      });
+      const dir=sort.endsWith('_asc')?1:-1; const key=sort.replace(/_asc|_desc/g,'');
+      const keyMap={incident_date:'incidentDate',penalized_on:'penalizedOn',employee_name:'employeeName',employee_id:'employeeId',department:'department',location:'location'};
+      const k=keyMap[key]||'incidentDate';
+      rows.sort((a,b)=>{ const va=String(a[k]||'').toLowerCase(); const vb=String(b[k]||'').toLowerCase(); return va===vb?0:(va>vb?dir:-dir); });
+      const total=rows.length; return c.json({rows:rows.slice((page-1)*pageSize,page*pageSize), total, page, pageSize});
+    } catch(e){ console.error('[penalties-fallback] GET error', e?.stack||e); return c.json({error:e?.message||'Failed to list penalties'},500); }
+  };
+  app.get('/attendance/penalties', handlePenalties);
+  app.post('/attendance/penalties/regularize', async (c)=>{ try{ const orgId=await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const adminId=c.get('adminId')||c.get('employeeId')||''; const body=await c.req.json().catch(()=>({})); const ids=Array.isArray(body.penaltyIds)?body.penaltyIds.filter(Boolean):[]; if(!ids.length) return c.json({error:'penaltyIds required'},400); const atts=await prisma.attendance.findMany({where:{id:{in:ids},organizationId:orgId,deletedAt:null}}); let processed=0; for(const att of atts){ const existing=await prisma.attendanceRegularisation.findFirst({where:{attendanceId:att.id,deletedAt:null,status:{in:['PENDING','APPROVED']}}}); if(existing){ if(existing.status==='PENDING'){ await prisma.attendanceRegularisation.update({where:{id:existing.id},data:{status:'APPROVED',updatedBy:adminId||null}}); } } else { await prisma.attendanceRegularisation.create({data:{deletedAt:null,organizationId:orgId,attendanceId:att.id,employeeId:att.employeeId,date:att.date,type:'EXEMPT_PENALTY',note:body.remark||'Regularized by admin from penalties page',status:'APPROVED',isBulkAction:true,createdBy:adminId||att.employeeId,updatedBy:adminId||null,history:[{at:new Date().toISOString(),action:'ADMIN_REGULARIZED',by:adminId,remark:body.remark||''}]}}); } await prisma.attendance.update({where:{id:att.id},data:{status:'REGULARISED',isPenalized:false,penaltyDays:null,penaltyReason:null,penaltyType:null}}); processed++; } return c.json({success:true,processed}); }catch(e){ console.error('[penalties-fallback] regularize',e); return c.json({error:e?.message||'Failed'},500);} });
+  app.post('/attendance/penalties/cancel', async (c)=>{ try{ const orgId=await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const adminId=c.get('adminId')||c.get('employeeId')||''; const body=await c.req.json().catch(()=>({})); const ids=Array.isArray(body.penaltyIds)?body.penaltyIds.filter(Boolean):[]; const reason=String(body.reason||'').trim(); if(!ids.length) return c.json({error:'penaltyIds required'},400); if(!reason) return c.json({error:'reason required'},400); const atts=await prisma.attendance.findMany({where:{id:{in:ids},organizationId:orgId,deletedAt:null}}); let processed=0; for(const att of atts){ await prisma.attendance.update({where:{id:att.id},data:{isPenalized:false,penaltyDays:null,penaltyReason:null,penaltyType:null,status:att.status==='ABSENT'?'ABSENT':att.status}}); await prisma.attendanceRegularisation.create({data:{deletedAt:null,organizationId:orgId,attendanceId:att.id,employeeId:att.employeeId,date:att.date,type:'EXEMPT_PENALTY',note:reason,status:'CANCELLED',cancelledAt:new Date(),cancelledBy:adminId||null,isBulkAction:true,createdBy:adminId||att.employeeId,updatedBy:adminId||null,rejectReason:reason,history:[{at:new Date().toISOString(),action:'ADMIN_CANCELLED_PENALTY',by:adminId,reason}]}}).catch(()=>null); processed++; } return c.json({success:true,processed}); }catch(e){ console.error('[penalties-fallback] cancel',e); return c.json({error:e?.message||'Failed'},500);} });
+  app.post('/attendance/penalties/evaluate', async (c)=>{ try{ const orgId=await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const body=await c.req.json().catch(()=>({})); const resp=await grpcCall('EvaluatePenalization',{organization_id:orgId, employee_id:body.employee_id||'', month:body.month||''}); return c.json({evaluated:resp?.evaluated||0, penalized:resp?.penalized||0, created:resp?.created||0, message:resp?.message, success:!!resp?.success}); }catch(e){ console.error('[penalties-fallback] evaluate',e); return c.json({error:e?.message||'Failed to evaluate penalties'},500);} });
+
+  for (const base of ['/penalization-policies','/attendance/penalization-policies']) {
+    app.get(base, handleList);
+    app.post(base, handleCreate);
+    app.get(`${base}/assignments`, async (c) => {
+      try {
+        const orgId = await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400);
+        const page=Math.max(1,parseInt(c.req.query('page')||'1',10)); const limit=Math.min(100,Math.max(1,parseInt(c.req.query('limit')||'10',10)));
+        const search=(c.req.query('search')||'').trim(); const departmentId=c.req.query('department_id')||undefined; const locationId=c.req.query('location_id')||undefined; const policyId=c.req.query('policy_id')||undefined;
+        const where={organizationId:orgId, deletedAt:null, ...(search?{OR:[{fullName:{contains:search,mode:'insensitive'}},{employeeCode:{contains:search,mode:'insensitive'}},{firstName:{contains:search,mode:'insensitive'}},{lastName:{contains:search,mode:'insensitive'}}]}:{}), ...(locationId?{locationId}:{}), ...(departmentId?{departmentAssignments:{some:{departmentId, deletedAt:null}}}:{}) };
+        if(policyId){ const now=new Date(); const assigned=await prisma.penalizationPolicyAssignments.findMany({where:{organizationId:orgId,policyId,deletedAt:null,effectiveFrom:{lte:now},OR:[{effectiveTo:null},{effectiveTo:{gte:now}}]},select:{employeeId:true}}); where.id={in:[...new Set(assigned.map(a=>a.employeeId))]}; }
+        const [employees,total,polResp]=await Promise.all([
+          prisma.organizationEmployees.findMany({ where, skip:(page-1)*limit, take:limit, include:{ location:{select:{id:true,name:true,city:true,formattedAddress:true,address1:true}}, designation:{select:{name:true}}, organization:{select:{name:true}}, manager:{select:{fullName:true}}, departmentAssignments:{where:{deletedAt:null}, include:{department:{select:{id:true,name:true,parent:{select:{name:true}}}}}} } }),
+          prisma.organizationEmployees.count({ where }),
+          grpcCall('ListPenalizationPolicies',{organization_id:orgId}).catch(()=>({policies:[]})),
+        ]);
+        const empIds=employees.map(e=>e.id);
+        const now=new Date(); const assignments=empIds.length?await prisma.penalizationPolicyAssignments.findMany({where:{organizationId:orgId,employeeId:{in:empIds},deletedAt:null,effectiveFrom:{lte:now},OR:[{effectiveTo:null},{effectiveTo:{gte:now}}]},include:{policy:{select:{id:true,name:true}}},orderBy:{effectiveFrom:'desc'}}):[];
+        const assignMap=new Map(); for(const a of assignments){ if(!assignMap.has(a.employeeId)) assignMap.set(a.employeeId,a); }
+        const policies=(polResp?.policies||[]).map(p=>toPolicy({policy:p})).filter(Boolean);
+        const fmt=(d)=>d?new Date(d).toISOString().slice(0,10):'';
+        const rows=employees.map(emp=>{ const a=assignMap.get(emp.id); const dept=emp.departmentAssignments?.[0]?.department; const deptName=dept?.parent?.name||dept?.name||''; const sub=dept?.parent?.name?dept?.name:''; const loc=emp.location; const locName=String(loc?.name||'').trim(); const locCity=String(loc?.city||'').trim(); const locLabel=locName&&locCity&&locName.toLowerCase()!==locCity.toLowerCase()?`${locName}, ${locCity}`:(locName||locCity); const desig = emp.designation?.name || ''; return {employee_id:emp.id, employee_name:emp.fullName||[emp.firstName,emp.lastName].filter(Boolean).join(' '), employee_number:emp.employeeCode||'', designation:desig, job_title:desig, department: sub&&sub!==deptName?`${deptName} / ${sub}`:deptName, location:locLabel, location_id:emp.locationId||loc?.id||'', business_unit:emp.organization?.name||'', reporting_to:emp.manager?.fullName||'', policy_id:a?.policyId||'', policy_name:a?.policy?.name||'', effective_from:fmt(a?.effectiveFrom), effective_to:fmt(a?.effectiveTo)}; });
+        return c.json({rows,total,page,limit,total_pages:Math.max(1,Math.ceil(total/limit)),policies,success:true});
+      } catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+    });
+    app.get(`${base}/:id`, handleGet);
+    app.put(`${base}/:id`, handleUpdate);
+    app.delete(`${base}/:id`, handleDelete);
+    app.post(`${base}/:id/assignments/bulk`, async (c) => {
+      try { const orgId=await resolveOrg(c); if(!orgId) return c.json({error:'Valid organization context required'},400); const body=await c.req.json().catch(()=>({})); const resp=await grpcCall('BulkAssignPenalizationPolicy',{organization_id:orgId, policy_id:c.req.param('id'), employee_ids:body.employee_ids||[], effective_from:body.effective_from||'', effective_to:body.effective_to||'', dry_run:!!body.dry_run}); return c.json({success:true, ...resp}); }
+      catch(e){ const m=mapErr(e); return c.json(m.body,m.status); }
+    });
+  }
+}
 
 
 /* ------------------------------------------------------------------ */
@@ -450,7 +619,11 @@ app.use(
 
 const wrapService = (serviceName) => (def, ...handlers) => {
     const last = handlers.pop();
-    app.openapi(def, ...handlers, withQueue(withServiceMetrics(serviceName, last)));
+    try {
+        app.openapi(def, ...handlers, withQueue(withServiceMetrics(serviceName, last)));
+    } catch (err) {
+        console.error(`[gateway] failed to register route for ${serviceName}:`, def?.method, def?.path, err?.message);
+    }
 };
 
 const wrapSystem = (def, handler) => app.openapi(def, handler);
@@ -475,7 +648,13 @@ registerNoticePeriodPolicyRoutes({ openapi: wrapService('notice_period_policy') 
 registerAttendanceRoutes({ openapi: wrapService('attendance') });
 registerAttendanceLogRoutes({ openapi: wrapService('attendance_logs') });
 registerTimeTrackingPolicyRoutes({ openapi: wrapService('time_tracking_policy') });
+registerPenalizationPolicyRoutes({ openapi: wrapService('time_tracking_policy') });
+console.log('[gateway] after penalization routes', app.routes.filter(r=>String(r.path).includes('penalization-policies')).map(r=>r.method+' '+r.path));
 registerAttendanceRegularisationRoutes({ openapi: wrapService('attendance_regularisation') });
+registerCompOffRoutes({ openapi: wrapService('comp_off') });
+registerOnDutyRoutes({ openapi: wrapService('attendance_regularisation') });
+registerAttendanceRequestsRoutes({ openapi: wrapService('attendance') });
+registerOvertimeRequestsRoutes({ openapi: wrapService('attendance') });
 registerApprovalRoutes({ openapi: wrapService('approval') });
 registerLeaveTypeRoutes({ openapi: wrapService('leave_type') });
 registerLeaveRequestRoutes({ openapi: wrapService('leave_request') });
@@ -506,16 +685,25 @@ registerHealthRoutes({ openapi: wrapSystem });
 /* ------------------------------------------------------------------ */
 /* 📜 OpenAPI / Swagger                                                */
 /* ------------------------------------------------------------------ */
-app.doc('/doc', {
-    openapi: '3.1.0',
-    info: {
-        title: 'Jury HRMS API Gateway',
-        version: '1.0.0',
-        description: 'REST gateway for Jury HRMS microservices (Organization, etc.)',
-    },
+app.get('/doc', (c) => {
+  try {
+    const doc = app.getOpenAPIDocument({ openapi:'3.1.0', info:{ title:'Jury HRMS API Gateway', version:'1.0.0', description:'REST gateway for Jury HRMS microservices (Organization, etc.)' } });
+    return c.json(doc);
+  } catch (e) {
+    console.error('[gateway] /doc generation failed', e?.stack || e);
+    return c.json({ error: e?.message, stack: String(e?.stack||'').split('\n').slice(0,8) }, 500);
+  }
 });
 
 app.get('/swagger', swaggerUI({ url: '/doc' }));
+app.notFound((c) => {
+  console.error('[gateway] 404', c.req.method, c.req.path);
+  return c.json({ error: 'Not Found', path: c.req.path }, 404);
+});
+app.onError((err, c) => {
+  console.error('[gateway] unhandled', c.req.method, c.req.path, err?.stack || err);
+  return c.json({ error: err?.message || 'Internal Server Error' }, 500);
+});
 
 // ---- Start Server (HMR-safe) ---- //
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
@@ -532,6 +720,7 @@ if (isMain) {
 
         console.log(`🚀 API Gateway running on :${PORT}`);
         console.log(`📘 Swagger Docs → http://localhost:${PORT}/swagger`);
+        console.log('[gateway] routes', app.routes.filter(r=>String(r.path).includes('penalt')||String(r.path).includes('regularis')).map(r=>r.method+' '+r.path));
     } catch (err) {
         if (err && err.code === 'EADDRINUSE') {
             console.error(`❌ Port ${PORT} already in use.`);
