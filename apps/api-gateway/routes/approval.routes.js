@@ -341,6 +341,7 @@ export default function registerApprovalRoutes({ openapi }) {
           approver_id: objectIdSchema.optional(),
           page: z.string().transform(Number).default('1'),
           limit: z.string().transform(Number).default('10'),
+          status: z.string().optional(),
         }),
       },
       responses: { 200: {} },
@@ -354,6 +355,7 @@ export default function registerApprovalRoutes({ openapi }) {
           approver_id: q.approver_id ?? '',
           page: q.page,
           limit: q.limit,
+          status: q.status ?? '',
         };
 
         const res = await new Promise((resolve, reject) => {

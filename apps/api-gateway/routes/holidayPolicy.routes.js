@@ -6,11 +6,13 @@ export default function registerHolidayPolicyRoutes({ openapi: app }) {
     const createPolicySchema = z.object({
         organization_id: z.string({ required_error: 'Organization ID is required' }),
         name: z.string({ required_error: 'Policy name is required' }),
+        max_restricted_per_year: z.number().int().min(0).optional(),
     });
 
     const updatePolicySchema = z.object({
         name: z.string().optional(),
         is_active: z.boolean().optional(),
+        max_restricted_per_year: z.number().int().min(0).optional(),
     });
 
     const idParamSchema = z.object({
@@ -187,6 +189,7 @@ export default function registerHolidayPolicyRoutes({ openapi: app }) {
                                             organization_id: z.string(),
                                             name: z.string(),
                                             is_active: z.boolean(),
+                                            max_restricted_per_year: z.number(),
                                             created_at: z.string(),
                                             updated_at: z.string(),
                                         })

@@ -97,7 +97,13 @@ export default function registerAdminRoutes(app) {
                 user: response.user ? JSON.parse(response.user) : null
             }, 200);
         } catch (error) {
-            return c.json({ error: error.message }, error.code === 5 ? 404 : 500);
+            // Expired/invalid tokens are an auth failure (401), not a server
+            // outage — mapping them to 500 made the portal show a misleading
+            // "Authentication service is unavailable" error instead of
+            // redirecting to login. UNAVAILABLE (service down) stays 503.
+            const code = error?.code;
+            const status = code === 7 || code === 16 ? 401 : code === 5 ? 404 : code === 14 ? 503 : 500;
+            return c.json({ error: error.message }, status);
         }
     });
 

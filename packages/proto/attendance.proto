@@ -139,6 +139,16 @@ message AttendanceListItem {
   double penalty_days = 15;
   string penalty_reason = 16;
   string penalty_type = 17;
+
+  // Latest active regularisation for this attendance row (PENDING wins over
+  // APPROVED so the UI can show "Requested" and disable the action).
+  string regularisation_status = 18;
+  string regularisation_id = 19;
+  string regularisation_type = 20;
+
+  // Day kind (OFFICE | WORK_FROM_HOME | ON_DUTY | PARTIAL_DAY). Lets the UI
+  // distinguish an approved On-Duty day from a regular office PRESENT day.
+  string mode = 21;
 }
 
 message Employee {

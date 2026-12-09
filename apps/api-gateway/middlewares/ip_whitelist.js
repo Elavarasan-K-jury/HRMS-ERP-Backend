@@ -60,8 +60,25 @@ export async function ipWhitelist(c, next) {
     const isDomainAllowed = ALLOWED_DOMAINS.some((allowed) =>
         origin.includes(allowed),
     );
+    const isLocalOrigin = (() => {
+        if (!origin) return false;
+        try {
+            const host = new URL(
+                origin.includes('://') ? origin : `http://${origin}`,
+            ).hostname;
+            return (
+                host === 'localhost' ||
+                host === '127.0.0.1' ||
+                host === '0.0.0.0' ||
+                host === '::1' ||
+                host === '[::1]'
+            );
+        } catch {
+            return false;
+        }
+    })();
 
-    if (!isIpAllowed && !isDomainAllowed) {
+    if (!isIpAllowed && !isDomainAllowed && !isLocalOrigin) {
         return c.json(
             {
                 error: 'Access Denied',

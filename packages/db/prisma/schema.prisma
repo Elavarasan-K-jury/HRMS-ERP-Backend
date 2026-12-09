@@ -1310,6 +1310,10 @@ model HolidayPolicies {
   organizationId String  @map("organization_id") @db.ObjectId
   name           String
   isActive       Boolean @default(true)
+  // Maximum number of restricted/optional holidays an employee may avail
+  // per calendar year. Excess restricted holidays are treated as LOP.
+  // null = no limit (default, backwards compatible).
+  maxRestrictedPerYear Int? @map("max_restricted_per_year")
 
   organization Organizations                     @relation(fields: [organizationId], references: [id])
   holidays     Holidays[]
@@ -1489,6 +1493,12 @@ model WorkdayRequests {
   startTime      DateTime?             @map("start_time")
   endTime        DateTime?             @map("end_time")
   reason         String?
+  purpose        String?
+  location       String?
+  duration       String?               @default("FULL_DAY") // FULL_DAY | HALF_DAY | HOURLY
+  halfDaySession String?               @map("half_day_session") // FIRST_HALF | SECOND_HALF
+  partialDayType String?               @map("partial_day_type") // LATE_ARRIVAL | LEAVE_EARLY
+  partialMinutes Int?                  @map("partial_minutes")
   status         WorkdayStatus         @default(PENDING)
   approvalLevel  Int?                  @default(1)
   approvedAt     DateTime?
@@ -1502,6 +1512,43 @@ model WorkdayRequests {
   createdAt DateTime  @default(now()) @map("created_at")
   updatedAt DateTime  @updatedAt @map("updated_at")
   deletedAt DateTime? @map("deleted_at")
+}
+
+model OvertimeRequest {
+  id                String    @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId    String    @map("organization_id") @db.ObjectId
+  employeeId        String    @map("employee_id") @db.ObjectId
+  fromDate          DateTime  @map("from_date") @db.Date
+  toDate            DateTime  @map("to_date") @db.Date
+  hoursPerDay       String    @map("hours_per_day") // HH:MM
+  note              String?
+  notifyEmployeeIds String[]  @map("notify_employee_ids") @db.ObjectId
+  status            String    @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
+  approvalChain     Json?
+  actionBy          String?   @map("action_by") @db.ObjectId
+  actionAt          DateTime? @map("action_at")
+  remarks           String?
+  createdBy         String?   @map("created_by") @db.ObjectId
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+  deletedAt         DateTime? @map("deleted_at")
+
+  @@index([organizationId, employeeId, status])
+  @@index([organizationId, status])
+}
+
+model Notifications {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  organizationId String    @map("organization_id") @db.ObjectId
+  recipientId    String    @map("recipient_id") @db.ObjectId
+  title          String
+  message        String
+  type           String    @default("OVERTIME")
+  entityId       String?   @map("entity_id") @db.ObjectId
+  read           Boolean   @default(false)
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@index([recipientId, read])
 }
 
 // ============================================================================

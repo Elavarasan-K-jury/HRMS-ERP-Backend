@@ -14,6 +14,7 @@ function toApiPolicy(p) {
         organization_id: p.organizationId,
         name: p.name,
         is_active: p.isActive,
+        max_restricted_per_year: p.maxRestrictedPerYear ?? 0,
 
         created_at: p.createdAt?.toISOString() || '',
         updated_at: p.updatedAt?.toISOString() || '',
@@ -26,13 +27,17 @@ const impl = {
     -------------------------------------------------------- */
     CreateHolidayPolicy: async (call, cb) => {
         try {
-            const { organization_id, name } = call.request;
+            const { organization_id, name, max_restricted_per_year } = call.request;
 
             const policy = await prisma.holidayPolicies.create({
                 data: {
                     organizationId: organization_id,
                     name,
                     isActive: true,
+                    maxRestrictedPerYear:
+                        typeof max_restricted_per_year === 'number' && max_restricted_per_year > 0
+                            ? max_restricted_per_year
+                            : null,
                 },
             });
 
@@ -50,13 +55,19 @@ const impl = {
     -------------------------------------------------------- */
     UpdateHolidayPolicy: async (call, cb) => {
         try {
-            const { policy_id, name, is_active } = call.request;
+            const { policy_id, name, is_active, max_restricted_per_year } = call.request;
 
             const policy = await prisma.holidayPolicies.update({
                 where: { id: policy_id },
                 data: {
                     name: name ?? undefined,
                     isActive: typeof is_active === 'boolean' ? is_active : undefined,
+                    ...(typeof max_restricted_per_year === 'number'
+                        ? {
+                            maxRestrictedPerYear:
+                                max_restricted_per_year > 0 ? max_restricted_per_year : null,
+                        }
+                        : {}),
                 },
             });
 

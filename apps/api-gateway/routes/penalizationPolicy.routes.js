@@ -337,6 +337,7 @@ export default function registerPenalizationPolicyRoutes({ openapi }) {
               emp.fullName ||
               [emp.firstName, emp.lastName].filter(Boolean).join(" "),
             employee_number: emp.employeeCode || "",
+            designation: emp.designation?.name || "",
             department:
               subDeptName && subDeptName !== deptName
                 ? `${deptName} / ${subDeptName}`

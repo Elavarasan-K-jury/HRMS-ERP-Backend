@@ -70,6 +70,12 @@ message WorkdaySummary {
   string end_time        = 8;
   string reason          = 9;
   string status          = 10;
+  string duration        = 11;
+  string half_day_session = 12;
+  string purpose         = 13;
+  string location        = 14;
+  string partial_day_type = 15;
+  int32  partial_minutes  = 16;
 }
 
 message CompOffSummary {
@@ -222,6 +228,7 @@ message ListPendingRequest {
   string approver_id     = 2; // optional filter
   int32 page             = 3;
   int32 limit            = 4;
+  string status          = 5; // optional: PENDING,APPROVED,REJECTED,CANCELLED (comma-separated). empty = pending+in_progress
 }
 
 // ---------- Logs & Instance responses ----------

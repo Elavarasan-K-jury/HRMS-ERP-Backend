@@ -24,6 +24,8 @@ import {
 // Phase 2 — forgotten clock-out safety net (idempotent auto-close of open
 // sessions past their permitted duration; opt-in scheduling in main()).
 import { sweepMissingPunches } from "./missingPunchSweeper.js";
+// Frequency-aware weekly-off resolver (honours 1st/3rd Saturday style rules).
+import { getWeeklyOffForDate } from "./weeklyOff.js";
 // Phase 2.1 — legacy AttendancePolicies decoupling: the engine no longer
 // queries AttendancePolicies anywhere (thresholds removed from
 // computeAttendanceStatus and the sweeper; classification derives from
@@ -306,30 +308,91 @@ async function getShiftForDate(employeeId, organizationId, workDate) {
    Weekly Off lookup for the day
    Uses EmployeeWeeklyOffAssignment as sole source of truth.
    Shifts.weeklyOff is deprecated (never read here).
+   Frequency-aware (ALL / FIRST / THIRD / LAST …) so alternate-Saturday style
+   rules are honoured — see ./weeklyOff.js.
 =========================== */
 
-async function getWeeklyOffForDate(employeeId, date) {
-  try {
-    const dayOfWeek = date.toLocaleDateString('en-US', { weekday: 'long' }).toUpperCase();
+/* ===========================
+   Restricted (optional) holiday yearly limit
+   ---------------------------------------------------------------
+   Each HolidayPolicy can cap how many restricted/optional holidays an
+   employee may avail per calendar year (maxRestrictedPerYear). The cap is
+   optional (null/0 = unlimited, backwards compatible). Availed restricted
+   holidays are ordered chronologically; once the employee exceeds the cap,
+   further un-worked restricted holidays are classified ABSENT (Loss of Pay).
+   Working on a restricted holiday is a normal working day and does not
+   consume a paid restricted-holiday slot for that day's classification.
+=========================== */
 
-    const assignment = await prisma.employeeWeeklyOffAssignment.findFirst({
-      where: { deletedAt: null,
-        employeeId,
-        effectiveFrom: { lte: date },
-        OR: [{ effectiveTo: null }, { effectiveTo: { gte: date } }],
+async function getRestrictedHolidayContext(attendance) {
+  try {
+    const employeeId = attendance.employeeId;
+    const organizationId = attendance.organizationId;
+    if (!employeeId || !organizationId || !attendance.date) return null;
+
+    const date = startOfDay(attendance.date);
+    const dayKey = localDayKey(date);
+    const year = date.getFullYear();
+
+    // Holiday policy in effect for this employee on that date.
+    const assignment = await prisma.employeeHolidayPolicyAssignment.findFirst({
+      where: { employeeId, organizationId, effectiveFrom: { lte: endOfDay(date) } },
+      orderBy: [{ effectiveFrom: "desc" }, { createdAt: "desc" }],
+      include: { policy: { select: { id: true, maxRestrictedPerYear: true } } },
+    });
+    const policy = assignment?.policy;
+    const max = Number(policy?.maxRestrictedPerYear) || 0;
+    if (!policy || max <= 0) return null;
+
+    // All holidays for this policy (plus unassigned/org-wide rows) in the year.
+    const yearStart = new Date(year, 0, 1);
+    const yearEnd = new Date(year + 1, 0, 1);
+    const yearHolidays = await prisma.holidays.findMany({
+      where: {
+        organizationId,
+        date: { gte: yearStart, lt: yearEnd },
+        OR: [{ policyId: policy.id }, { policyId: null }],
       },
-      include: { weeklyOffPolicy: true },
+      orderBy: { date: "asc" },
     });
 
-    if (!assignment?.weeklyOffPolicy?.offDays) return null;
+    const restricted = yearHolidays.filter(
+      (h) =>
+        h.leaveOptional === true ||
+        String(h.type || "").toUpperCase() === "RESTRICTED" ||
+        String(h.type || "").toUpperCase() === "OPTIONAL"
+    );
+    const current = restricted.find((h) => localDayKey(h.date) === dayKey);
+    if (!current) return { isRestricted: false, overLimit: false };
 
-    const offDays = assignment.weeklyOffPolicy.offDays;
-    if (!Array.isArray(offDays)) return null;
+    // Count restricted holidays before this date that were availed (no work).
+    const prior = restricted.filter((h) => localDayKey(h.date) < dayKey);
+    let availedBefore = 0;
+    if (prior.length) {
+      const records = await prisma.attendance.findMany({
+        where: {
+          employeeId,
+          organizationId,
+          date: { gte: startOfDay(prior[0].date), lte: endOfDay(prior[prior.length - 1].date) },
+        },
+        select: { date: true, checkIn: true, checkOut: true, status: true },
+      });
+      const workedKeys = new Set(
+        records
+          .filter(
+            (r) =>
+              r.checkIn ||
+              r.checkOut ||
+              String(r.status || "").toUpperCase() === "PRESENT"
+          )
+          .map((r) => localDayKey(r.date))
+      );
+      availedBefore = prior.filter((h) => !workedKeys.has(localDayKey(h.date))).length;
+    }
 
-    const matched = offDays.find(d => d.day === dayOfWeek);
-    return matched || null;
-  } catch (error) {
-    console.log(`getWeeklyOffForDate(${employeeId}, ${date})`, error);
+    return { isRestricted: true, overLimit: availedBefore + 1 > max };
+  } catch (e) {
+    console.warn("[attendance] restricted holiday limit evaluation failed:", e?.message);
     return null;
   }
 }
@@ -342,6 +405,19 @@ async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) 
   try {
     const result = { ...attendance };
     const businessTz = tz || HOST_TZ;
+
+    // Approved On-Duty is an authoritative day-kind: presence and hours were
+    // written by the OD approval write-back, so punch-derived recomputation
+    // must not downgrade it to ABSENT/PENDING.
+    if (String(attendance.mode || '').toUpperCase() === 'ON_DUTY') {
+      return {
+        ...attendance,
+        status: 'PRESENT',
+        grossHours: attendance.grossHours ?? 0,
+        effectiveHours: attendance.effectiveHours ?? 0,
+        lateArrivalMinutes: 0,
+      };
+    }
 
     const checkIn = attendance.checkIn ? new Date(attendance.checkIn) : null;
     const checkOut = attendance.checkOut ? new Date(attendance.checkOut) : null;
@@ -424,11 +500,31 @@ async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) 
 
     let status = attendance.status || "PENDING";
 
+    // Restricted (optional) holiday: the employee may choose to avail it OR
+    // work normally. If they punched in/out, classification must run as a
+    // regular working day (PRESENT/LATE/...) instead of forcing HOLIDAY.
+    // Not working keeps HOLIDAY up to the policy's yearly restricted limit;
+    // beyond the limit the day is LOP (ABSENT). Public/non-restricted
+    // holidays are unaffected (isRestricted=false).
+    const hasRealWork = Boolean(firstRealPunchAt || checkIn || checkOut);
+    const restrictedHoliday = attendance.isHoliday
+      ? await getRestrictedHolidayContext(attendance)
+      : null;
+    const restrictedHolidayWorked =
+      Boolean(restrictedHoliday?.isRestricted) && hasRealWork;
+
     if (status === "REGULARISED") {
-      // Regularised days keep their status — do not recompute from punch times
-    } else if (attendance.isHoliday) {
+      // Regularised days keep their status — do not recompute from punch
+      // times. They are also exempt from lateness/penalty, so the raw late
+      // metric is zeroed even though the punches still exist.
+      lateMinutes = 0;
+    } else if (attendance.isHoliday && restrictedHoliday?.isRestricted && !restrictedHolidayWorked) {
+      // Restricted/optional holiday, not worked: paid until the yearly cap,
+      // then Loss of Pay for the excess.
+      status = restrictedHoliday.overLimit ? "ABSENT" : "HOLIDAY";
+    } else if (attendance.isHoliday && !restrictedHolidayWorked) {
       status = "HOLIDAY";
-    } else if (weeklyOffDay) {
+    } else if (weeklyOffDay && !restrictedHolidayWorked) {
       status = weeklyOffDay.type === 'FIRST_HALF' || weeklyOffDay.type === 'SECOND_HALF' ? "HALF_DAY" : "WEEKLY_OFF";
     } else if (!checkIn && !checkOut) {
       const leaveDate = new Date(attendance.date);
@@ -551,6 +647,7 @@ function mapAttendanceToProto(att) {
     effective_hours: att.effectiveHours ?? 0,
     late_arrival_minutes: att.lateArrivalMinutes ?? 0,
     status: att.status ?? "PENDING",
+    mode: att.mode ?? "OFFICE",
     is_penalized: !!att.isPenalized,
     penalty_days: att.penaltyDays ?? 0,
     penalty_reason: att.penaltyReason || "",
@@ -719,7 +816,7 @@ const impl = {
           });
           try {
             const staleShift = await getShiftForDate(employee_id, employee.organizationId, stale.date);
-            const staleWeeklyOff = await getWeeklyOffForDate(employee_id, stale.date);
+            const staleWeeklyOff = await getWeeklyOffForDate(prisma, employee_id, stale.date);
             const staleComputed = await computeAttendanceStatus({ attendance: { ...stale, checkOut: closeAt }, shift: staleShift, weeklyOffDay: staleWeeklyOff, tz });
             if (staleComputed) {
               await prisma.attendance.update({
@@ -831,7 +928,7 @@ const impl = {
       });
 
       const shift = await getShiftForDate(employee_id, employee.organizationId, today);
-      const weeklyOffDay = await getWeeklyOffForDate(employee_id, attendance.date);
+      const weeklyOffDay = await getWeeklyOffForDate(prisma, employee_id, attendance.date);
 
       // recompute metrics
       // Phase 4B-0: computeAttendanceStatus is async (reads attendance logs and
@@ -1104,7 +1201,7 @@ const impl = {
       // post-midnight checkout computes the shift/weekly-off of the day the
       // session belongs to — not the day the checkout happened.
       const shift = await getShiftForDate(employee_id, employee.organizationId, attendance.date);
-      const weeklyOffDay = await getWeeklyOffForDate(employee_id, attendance.date);
+      const weeklyOffDay = await getWeeklyOffForDate(prisma, employee_id, attendance.date);
 
       // Phase 4B-0: await the async computation before persisting (same fix as
       // CheckIn — see the detailed comment there). The punch (attendance row +
@@ -1328,7 +1425,7 @@ const impl = {
       }
 
       const shift = await getShiftForDate(employee_id, employee.organizationId, d);
-      const weeklyOffDay = await getWeeklyOffForDate(employee_id, d);
+      const weeklyOffDay = await getWeeklyOffForDate(prisma, employee_id, d);
       const tz = await resolveAttendanceTimezone(employee);
 
       const computed = await computeAttendanceStatus({
@@ -1418,6 +1515,27 @@ const impl = {
         orderBy: { date: "desc" },
       });
 
+      // Latest regularisation per attendance row (mirrors the org-wide view).
+      // The employee log uses this to render a "Reg" badge and to suppress
+      // penalty/late indicators while a request is pending or approved.
+      const regByAtt = new Map();
+      if (records.length) {
+        const regs = await prisma.attendanceRegularisation.findMany({
+          where: {
+            deletedAt: null,
+            attendanceId: { in: records.map((r) => r.id) },
+          },
+          orderBy: { createdAt: "desc" },
+        });
+        const rank = { PENDING: 3, APPROVED: 2, REJECTED: 1, CANCELLED: 1 };
+        for (const r of regs) {
+          const prev = regByAtt.get(r.attendanceId);
+          const rRank = rank[r.status] || 0;
+          const pRank = prev ? rank[prev.status] || 0 : -1;
+          if (!prev || rRank > pRank) regByAtt.set(r.attendanceId, r);
+        }
+      }
+
       // Recompute status for each record to reflect latest leave/holiday/weekly-off state
       // Phase 2: same resolved business-date timezone as the punch path
       // (single employee per request). This is a READ path — it never
@@ -1430,16 +1548,27 @@ const impl = {
         try {
           const d = new Date(rec.date);
           const shift = await getShiftForDate(employee_id, rec.organizationId, d);
-          const weeklyOffDay = await getWeeklyOffForDate(employee_id, d);
+          const weeklyOffDay = await getWeeklyOffForDate(prisma, employee_id, d);
           const computed = await computeAttendanceStatus({ attendance: rec, shift, weeklyOffDay, tz: listTz });
-          recomputed.push({ ...rec, status: computed.status });
+          // Merge computed metrics (status, gross/effective, lateness) — not
+          // just status — so regularised days drop their stored late metric.
+          recomputed.push(computed ? { ...rec, ...computed } : rec);
         } catch {
           recomputed.push(rec);
         }
       }
 
       return callback(null, {
-        attendance: recomputed.map(mapAttendanceToProto),
+        attendance: recomputed.map((rec) => {
+          const mapped = mapAttendanceToProto(rec);
+          const reg = regByAtt.get(rec.id);
+          if (reg) {
+            mapped.regularisation_status = reg.status;
+            mapped.regularisation_id = reg.id;
+            mapped.regularisation_type = reg.type;
+          }
+          return mapped;
+        }),
         success: true,
         message: "Successfully listed attendance.",
       });
@@ -1503,13 +1632,41 @@ const impl = {
         orderBy: { date: "asc" }
       });
 
+      // Latest regularisation per attendance row.
+      // PENDING wins over APPROVED so the UI can show "Requested" and disable
+      // the action; REJECTED/CANCELLED falls back to "Regularise" (re-request).
+      const regByAtt = new Map();
+      if (records.length) {
+        const regs = await prisma.attendanceRegularisation.findMany({
+          where: {
+            deletedAt: null,
+            attendanceId: { in: records.map((r) => r.id) },
+          },
+          orderBy: { createdAt: "desc" },
+        });
+        const rank = { PENDING: 3, APPROVED: 2, REJECTED: 1, CANCELLED: 1 };
+        for (const r of regs) {
+          const prev = regByAtt.get(r.attendanceId);
+          const rRank = rank[r.status] || 0;
+          const pRank = prev ? rank[prev.status] || 0 : -1;
+          if (!prev || rRank > pRank) regByAtt.set(r.attendanceId, r);
+        }
+      }
+
       // Group by day
       const dayMap = {};
       for (const rec of records) {
         const day = localDayKey(rec.date);
         if (!dayMap[day]) dayMap[day] = [];
 
-        dayMap[day].push(mapAttendanceToProto(rec));
+        const mapped = mapAttendanceToProto(rec);
+        const reg = regByAtt.get(rec.id);
+        if (reg) {
+          mapped.regularisation_status = reg.status;
+          mapped.regularisation_id = reg.id;
+          mapped.regularisation_type = reg.type;
+        }
+        dayMap[day].push(mapped);
       }
 
       const days = Object.keys(dayMap)

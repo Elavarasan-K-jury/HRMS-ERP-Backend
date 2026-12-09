@@ -602,12 +602,161 @@ async function applyRegularisationToAttendance(reg, attendance) {
 }
 
 /* ============================================================
+   HELPER: Apply an approved On-Duty (WORKDAY) request to Attendance
+   Mirrors the gateway's direct-approval write-back so both the approval
+   inbox path and the HR/Admin override path converge on the same state.
+============================================================ */
+function odDayKey(date) {
+    const d = new Date(date);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function odLocalDayBounds(date) {
+    const d = new Date(date);
+    const start = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+    const end = new Date(start);
+    end.setDate(end.getDate() + 1);
+    return { start, end };
+}
+
+function odHours(duration, startTime, endTime) {
+    if (duration === 'HOURLY') {
+        if (startTime && endTime) {
+            const mins = (new Date(endTime).getTime() - new Date(startTime).getTime()) / 60000;
+            if (mins > 0) return Math.round((mins / 60) * 100) / 100;
+        }
+        return 1;
+    }
+    if (duration === 'HALF_DAY') return 4;
+    return 8;
+}
+
+function odWindow(dayKeyValue, duration, startTime, endTime, halfDaySession) {
+    if (duration === 'HOURLY' && startTime && endTime) return { checkIn: startTime, checkOut: endTime };
+    if (duration === 'HALF_DAY') {
+        if (halfDaySession === 'SECOND_HALF') {
+            return { checkIn: new Date(`${dayKeyValue}T14:00:00`), checkOut: new Date(`${dayKeyValue}T18:00:00`) };
+        }
+        return { checkIn: new Date(`${dayKeyValue}T09:30:00`), checkOut: new Date(`${dayKeyValue}T13:30:00`) };
+    }
+    return { checkIn: new Date(`${dayKeyValue}T09:30:00`), checkOut: new Date(`${dayKeyValue}T17:30:00`) };
+}
+
+async function applyOnDutyToAttendance(req, approverId, remarks) {
+    const start = new Date(req.startDate);
+    const end = req.endDate ? new Date(req.endDate) : start;
+    const cursor = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+    const last = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+    const duration = String(req.duration || 'FULL_DAY').toUpperCase();
+    const halfDaySession = String(req.halfDaySession || '').toUpperCase();
+    const hours = odHours(duration, req.startTime, req.endTime);
+    const attendanceIds = [];
+
+    let guard = 0;
+    while (cursor <= last && guard < 62) {
+        guard += 1;
+        const dayKeyValue = odDayKey(cursor);
+        const { start: dayStart, end: dayEnd } = odLocalDayBounds(cursor);
+        const existing = await prisma.attendance.findFirst({
+            where: {
+                deletedAt: null,
+                organizationId: req.organizationId,
+                employeeId: req.employeeId,
+                date: { gte: dayStart, lt: dayEnd },
+            },
+        });
+        const window = odWindow(dayKeyValue, duration, req.startTime, req.endTime, halfDaySession);
+        const data = {
+            mode: 'ON_DUTY',
+            status: 'PRESENT',
+            grossHours: hours,
+            effectiveHours: hours,
+            lateArrivalMinutes: 0,
+            isPenalized: false,
+            penaltyDays: null,
+            penaltyReason: null,
+            penaltyType: null,
+            deletedAt: null,
+        };
+        if (!existing?.checkIn && window.checkIn) data.checkIn = window.checkIn;
+        if (!existing?.checkOut && window.checkOut) data.checkOut = window.checkOut;
+
+        const attendance = existing
+            ? await prisma.attendance.update({ where: { id: existing.id }, data })
+            : await prisma.attendance.create({
+                data: {
+                    organizationId: req.organizationId,
+                    employeeId: req.employeeId,
+                    date: dayStart,
+                    ...data,
+                },
+            });
+        attendanceIds.push(attendance.id);
+        cursor.setDate(cursor.getDate() + 1);
+    }
+
+    return attendanceIds;
+}
+
+async function approvalActor(approvalInstanceId, action) {
+    if (!approvalInstanceId) return { id: null, remarks: null };
+    const log = await prisma.approvalLogs.findFirst({
+        where: { approvalId: approvalInstanceId, action },
+        orderBy: { approvedAt: 'desc' },
+    });
+    return { id: log?.approverId || null, remarks: log?.remarks || null };
+}
+
+/* ============================================================
    REDIS PUBSUB — subscribe to approval.instance.completed
    When a REGULARISATION approval is finalized, write back to Attendance.
 ============================================================ */
 async function subscribeToApprovalEvents() {
     await subscribe('approval.instance.completed', async (event) => {
         try {
+            if (event.entityType === 'WORKDAY') {
+                const wd = await prisma.workdayRequests.findFirst({
+                    where: { deletedAt: null, id: event.entityId },
+                });
+                if (!wd) {
+                    console.warn(`[regularisation-service] Workday ${event.entityId} not found for approval event`);
+                    return;
+                }
+                if (wd.type !== 'ON_DUTY' && wd.type !== 'PARTIAL_DAY') return;
+
+                if (event.finalStatus === 'COMPLETED') {
+                    if (wd.status !== 'PENDING') return; // idempotent
+                    const actor = await approvalActor(event.approvalInstanceId, 'APPROVED');
+                    let attendanceIds = [];
+                    if (wd.type === 'ON_DUTY') attendanceIds = await applyOnDutyToAttendance(wd, actor.id, actor.remarks);
+                    await prisma.workdayRequests.update({
+                        where: { id: wd.id },
+                        data: {
+                            status: 'APPROVED',
+                            approvedAt: new Date(),
+                            approvedBy: actor.id || null,
+                            remarks: actor.remarks || wd.remarks || null,
+                            attendanceId: attendanceIds[0] || wd.attendanceId || null,
+                        },
+                    });
+                    console.log(`[regularisation-service] ${wd.type} ${wd.id} APPROVED via approval event`);
+                } else if (event.finalStatus === 'REJECTED') {
+                    if (wd.status !== 'PENDING') return;
+                    const actor = await approvalActor(event.approvalInstanceId, 'REJECTED');
+                    await prisma.workdayRequests.update({
+                        where: { id: wd.id },
+                        data: {
+                            status: 'REJECTED',
+                            approvedAt: new Date(),
+                            approvedBy: actor.id || null,
+                            remarks: actor.remarks || 'Rejected',
+                        },
+                    });
+                    console.log(`[regularisation-service] ${wd.type} ${wd.id} REJECTED via approval event`);
+                }
+                return;
+            }
+
             if (event.entityType !== 'REGULARISATION') return;
 
             const reg = await prisma.attendanceRegularisation.findFirst({

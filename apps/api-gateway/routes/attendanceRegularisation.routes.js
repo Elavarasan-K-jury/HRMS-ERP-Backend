@@ -396,12 +396,69 @@ export default function registerRegularisationRoutes({ openapi }) {
                 const departments = String(q.department || '').split(',').map(s => s.trim()).filter(Boolean);
                 const locations = String(q.location || '').split(',').map(s => s.trim()).filter(Boolean);
                 const from = q.from ? new Date(q.from + 'T00:00:00') : null;
-                const to = q.to ? new Date(q.to + 'T23:59:59') : null;
+                const to = q.to ? new Date(q.to + 'T23:59:59.999') : null;
+                const localDayKey = (d) => {
+                    const x = new Date(d);
+                    return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+                };
                 const sortRaw = String(q.sort || 'incidentDate:desc');
                 const sort = sortRaw.includes(':') ? sortRaw.replace(':', '_') : sortRaw;
 
-                const where = { organizationId, deletedAt: null, isPenalized: true };
-                if (from || to) { where.date = {}; if (from) where.date.gte = from; if (to) where.date.lte = to; }
+                const dateWhere = {};
+                if (from || to) { dateWhere.date = {}; if (from) dateWhere.date.gte = from; if (to) dateWhere.date.lte = to; }
+
+                // Regularisations in the window (small buffer: reg.date can differ from attendance.date)
+                const regWindow = {};
+                if (from) regWindow.gte = new Date(from.getTime() - 7 * 86400000);
+                if (to) regWindow.lte = new Date(to.getTime() + 7 * 86400000);
+                const regsInRange = await prisma.attendanceRegularisation.findMany({
+                    where: { organizationId, deletedAt: null, ...(from || to ? { date: regWindow } : {}) },
+                    select: { id: true, attendanceId: true, employeeId: true, date: true, status: true, type: true, createdAt: true },
+                });
+
+                let statusWhere;
+                if (statusFilter === 'REGULARISED') {
+                    const approvedIds = [...new Set(regsInRange.filter(r => r.status === 'APPROVED' && r.attendanceId).map(r => r.attendanceId))];
+                    statusWhere = { OR: [{ status: 'REGULARISED' }, ...(approvedIds.length ? [{ id: { in: approvedIds } }] : [])] };
+                } else if (statusFilter === 'CANCELLED') {
+                    const rejectedIds = [...new Set(regsInRange.filter(r => (r.status === 'REJECTED' || r.status === 'CANCELLED') && r.attendanceId).map(r => r.attendanceId))];
+                    statusWhere = { id: { in: rejectedIds } };
+                } else if (statusFilter === 'ALL' || !statusFilter) {
+                    const approvedIds = [...new Set(regsInRange.filter(r => r.status === 'APPROVED' && r.attendanceId).map(r => r.attendanceId))];
+                    const rejectedIds = [...new Set(regsInRange.filter(r => (r.status === 'REJECTED' || r.status === 'CANCELLED') && r.attendanceId).map(r => r.attendanceId))];
+                    statusWhere = {
+                        OR: [
+                            { isPenalized: true },
+                            { status: 'REGULARISED' },
+                            {
+                                status: { notIn: ['HOLIDAY', 'WEEKLY_OFF', 'LEAVE'] },
+                                OR: [
+                                    { checkIn: null },
+                                    { checkOut: null },
+                                    { missingClockOut: true },
+                                ],
+                            },
+                            ...(approvedIds.length ? [{ id: { in: approvedIds } }] : []),
+                            ...(rejectedIds.length ? [{ id: { in: rejectedIds } }] : []),
+                        ],
+                    };
+                } else {
+                    statusWhere = {
+                        OR: [
+                            { isPenalized: true },
+                            {
+                                status: { notIn: ['HOLIDAY', 'WEEKLY_OFF', 'LEAVE'] },
+                                OR: [
+                                    { checkIn: null },
+                                    { checkOut: null },
+                                    { missingClockOut: true },
+                                ],
+                            },
+                        ],
+                    };
+                }
+
+                const where = { organizationId, deletedAt: null, ...dateWhere, ...statusWhere };
 
                 const atts = await prisma.attendance.findMany({
                     where,
@@ -417,18 +474,24 @@ export default function registerRegularisationRoutes({ openapi }) {
                 const empIds = [...new Set(atts.map(a => a.employeeId))];
                 const regs = await prisma.attendanceRegularisation.findMany({
                     where: { organizationId, deletedAt: null, OR: [{ attendanceId: { in: attIds } }, { employeeId: { in: empIds } }] },
-                    select: { id: true, attendanceId: true, employeeId: true, date: true, status: true, type: true }
+                    select: { id: true, attendanceId: true, employeeId: true, date: true, status: true, type: true, createdAt: true }
                 });
                 const regByAtt = new Map();
                 const pendingByEmpDate = new Set();
                 for (const r of regs) {
-                    if (r.attendanceId) regByAtt.set(r.attendanceId, r);
-                    if (r.status === 'PENDING') pendingByEmpDate.add(`${r.employeeId}::${new Date(r.date).toISOString().slice(0,10)}`);
+                    if (r.attendanceId) {
+                        const prev = regByAtt.get(r.attendanceId);
+                        const rCancel = r.status === 'REJECTED' || r.status === 'CANCELLED';
+                        const pCancel = prev && (prev.status === 'REJECTED' || prev.status === 'CANCELLED');
+                        if (!prev || rCancel || (!pCancel && new Date(r.createdAt) > new Date(prev.createdAt))) regByAtt.set(r.attendanceId, r);
+                    }
+                    if (r.status === 'PENDING') pendingByEmpDate.add(`${r.employeeId}::${localDayKey(r.date)}`);
                 }
 
                 const discrepancyFrom = (a) => {
                     const reason = String(a.penaltyReason || '').toUpperCase();
                     if (reason.includes('NO_ATTENDANCE') || a.status === 'ABSENT') return 'No attendance';
+                    if (a.missingClockOut || (a.checkIn && !a.checkOut) || (!a.checkIn && a.checkOut)) return 'Missing attendance logs';
                     if (reason.includes('LATE') || a.status === 'LATE') return 'Late arrival';
                     if (reason.includes('EARLY')) return 'Early leaving';
                     if (reason.includes('WORK_HOURS') || reason.includes('SHORTAGE') || a.status === 'HALF_DAY') return 'Work hours shortage';
@@ -437,9 +500,8 @@ export default function registerRegularisationRoutes({ openapi }) {
                 };
                 const statusFrom = (a) => {
                     const r = regByAtt.get(a.id);
+                    if (r?.status === 'REJECTED' || r?.status === 'CANCELLED') return 'Cancelled';
                     if (r?.status === 'APPROVED' || a.status === 'REGULARISED') return 'Regularised';
-                    if (r?.status === 'REJECTED') return 'Cancelled';
-                    if (a.isPenalized) return 'Penalised';
                     return 'Penalised';
                 };
 
@@ -447,7 +509,7 @@ export default function registerRegularisationRoutes({ openapi }) {
                     const emp = a.employee || {};
                     const dept = emp.departmentAssignments?.[0]?.department;
                     const deptPath = dept?.parent?.name ? `${dept.parent.name} / ${dept.name}` : (dept?.name || '');
-                    const incidentDate = a.date ? new Date(a.date).toISOString().slice(0,10) : '';
+                    const incidentDate = a.date ? localDayKey(a.date) : '';
                     const penalizedOn = incidentDate; // schema has no penalizedAt; buffer-based calc can be added with policy lookup
                     const rowStatus = statusFrom(a);
                     const disc = discrepancyFrom(a);
@@ -466,21 +528,23 @@ export default function registerRegularisationRoutes({ openapi }) {
                         hasPendingRegularisation: pendingByEmpDate.has(`${a.employeeId}::${incidentDate}`) || regByAtt.get(a.id)?.status === 'PENDING',
                     };
                 }).filter(r => {
-                    if (statusFilter && r.status.toUpperCase() !== statusFilter) return false;
+                    if (statusFilter && statusFilter !== 'ALL' && r.status.toUpperCase() !== statusFilter) return false;
                     if (discrepancies.length && !discrepancies.includes(r.discrepancy)) return false;
                     if (departments.length) {
-                        const dept = String(r.department || '').toLowerCase();
+                        const dept = String(r.department || '').toLowerCase().trim();
+                        if (!dept) return false;
                         const ok = departments.some(d => {
-                            const v = String(d || '').toLowerCase();
-                            return dept === v || dept.includes(v) || v.includes(dept);
+                            const v = String(d || '').toLowerCase().trim();
+                            return v && (dept === v || dept.startsWith(v + ' / '));
                         });
                         if (!ok) return false;
                     }
                     if (locations.length) {
-                        const loc = String(r.location || '').toLowerCase();
+                        const loc = String(r.location || '').toLowerCase().trim();
+                        if (!loc) return false;
                         const ok = locations.some(l => {
-                            const v = String(l || '').toLowerCase();
-                            return loc === v || loc.includes(v) || v.includes(loc);
+                            const v = String(l || '').toLowerCase().trim();
+                            return v && (loc === v || loc.includes(v) || v.includes(loc));
                         });
                         if (!ok) return false;
                     }
@@ -540,7 +604,7 @@ export default function registerRegularisationRoutes({ openapi }) {
                             await prisma.attendanceRegularisation.update({ where: { id: existing.id }, data: { status: 'APPROVED', updatedBy: adminId || null, history: Array.isArray(existing.history) ? [...existing.history, { at:new Date().toISOString(), action:'ADMIN_APPROVED', by:adminId, remark:body.remark||'' }] : [{ at:new Date().toISOString(), action:'ADMIN_APPROVED', by:adminId }] } });
                         }
                     } else {
-                        await prisma.attendanceRegularisation.create({ data: { organizationId, attendanceId: att.id, employeeId: att.employeeId, date: att.date, type: 'EXEMPT_PENALTY', note: body.remark || 'Regularized by admin from penalties page', status: 'APPROVED', isBulkAction: true, createdBy: adminId || att.employeeId, updatedBy: adminId || null, originalAttendance: { status: att.status, checkIn: att.checkIn, checkOut: att.checkOut, isPenalized: att.isPenalized, penaltyDays: att.penaltyDays, penaltyReason: att.penaltyReason, penaltyType: att.penaltyType }, history: [{ at:new Date().toISOString(), action:'ADMIN_REGULARIZED', by:adminId, remark:body.remark||'' }] } });
+                        await prisma.attendanceRegularisation.create({ data: { deletedAt: null, organizationId, attendanceId: att.id, employeeId: att.employeeId, date: att.date, type: 'EXEMPT_PENALTY', note: body.remark || 'Regularized by admin from penalties page', status: 'APPROVED', isBulkAction: true, createdBy: adminId || att.employeeId, updatedBy: adminId || null, originalAttendance: { status: att.status, checkIn: att.checkIn, checkOut: att.checkOut, isPenalized: att.isPenalized, penaltyDays: att.penaltyDays, penaltyReason: att.penaltyReason, penaltyType: att.penaltyType }, history: [{ at:new Date().toISOString(), action:'ADMIN_REGULARIZED', by:adminId, remark:body.remark||'' }] } });
                     }
                     await prisma.attendance.update({ where: { id: att.id }, data: { status: 'REGULARISED', isPenalized: false, penaltyDays: null, penaltyReason: null, penaltyType: null } });
                     processed++;
@@ -576,9 +640,9 @@ export default function registerRegularisationRoutes({ openapi }) {
                 for (const att of atts) {
                     const existing = await prisma.attendanceRegularisation.findFirst({ where: { attendanceId: att.id, deletedAt: null, status: { in: ['PENDING','APPROVED'] } } });
                     if (existing) {
-                        await prisma.attendanceRegularisation.update({ where: { id: existing.id }, data: { status: 'REJECTED', rejectReason: reason, updatedBy: adminId || null, history: Array.isArray(existing.history) ? [...existing.history, { at:new Date().toISOString(), action:'ADMIN_CANCELLED_PENALTY', by:adminId, reason }] : [{ at:new Date().toISOString(), action:'ADMIN_CANCELLED_PENALTY', by:adminId, reason }] } });
+                        await prisma.attendanceRegularisation.update({ where: { id: existing.id }, data: { status: 'CANCELLED', cancelledAt: new Date(), cancelledBy: adminId || null, rejectReason: reason, updatedBy: adminId || null, history: Array.isArray(existing.history) ? [...existing.history, { at:new Date().toISOString(), action:'ADMIN_CANCELLED_PENALTY', by:adminId, reason }] : [{ at:new Date().toISOString(), action:'ADMIN_CANCELLED_PENALTY', by:adminId, reason }] } });
                     } else {
-                        await prisma.attendanceRegularisation.create({ data: { organizationId, attendanceId: att.id, employeeId: att.employeeId, date: att.date, type: 'EXEMPT_PENALTY', note: reason, status: 'REJECTED', rejectReason: reason, isBulkAction: true, createdBy: adminId || att.employeeId, updatedBy: adminId || null, originalAttendance: { status: att.status, isPenalized: att.isPenalized, penaltyDays: att.penaltyDays, penaltyReason: att.penaltyReason, penaltyType: att.penaltyType }, history: [{ at:new Date().toISOString(), action:'ADMIN_CANCELLED_PENALTY', by:adminId, reason }] } });
+                        await prisma.attendanceRegularisation.create({ data: { deletedAt: null, organizationId, attendanceId: att.id, employeeId: att.employeeId, date: att.date, type: 'EXEMPT_PENALTY', note: reason, status: 'CANCELLED', cancelledAt: new Date(), cancelledBy: adminId || null, rejectReason: reason, isBulkAction: true, createdBy: adminId || att.employeeId, updatedBy: adminId || null, originalAttendance: { status: att.status, isPenalized: att.isPenalized, penaltyDays: att.penaltyDays, penaltyReason: att.penaltyReason, penaltyType: att.penaltyType }, history: [{ at:new Date().toISOString(), action:'ADMIN_CANCELLED_PENALTY', by:adminId, reason }] } });
                     }
                     await prisma.attendance.update({ where: { id: att.id }, data: { isPenalized: false, penaltyDays: null, penaltyReason: null, penaltyType: null } });
                     processed++;

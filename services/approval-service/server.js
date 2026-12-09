@@ -114,6 +114,13 @@ function mapRegularisationEntity(reg) {
   };
 }
 
+function workdayDayKey(value) {
+  if (!value) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 function mapWorkdayEntity(w) {
   if (!w) return {};
   return {
@@ -121,12 +128,18 @@ function mapWorkdayEntity(w) {
     organization_id: w.organizationId,
     employee_id: w.employeeId,
     type: w.type,
-    start_date: w.startDate?.toISOString() ?? '',
-    end_date: w.endDate?.toISOString() ?? '',
+    start_date: workdayDayKey(w.startDate),
+    end_date: workdayDayKey(w.endDate),
     start_time: w.startTime?.toISOString() ?? '',
     end_time: w.endTime?.toISOString() ?? '',
     reason: w.reason ?? '',
     status: w.status,
+    duration: w.duration ?? 'FULL_DAY',
+    half_day_session: w.halfDaySession ?? '',
+    purpose: w.purpose ?? '',
+    location: w.location ?? '',
+    partial_day_type: w.partialDayType ?? '',
+    partial_minutes: Number(w.partialMinutes || 0),
   };
 }
 
@@ -1159,14 +1172,18 @@ const instanceImpl = {
         approver_id,
         page = 1,
         limit = 10,
+        status = '',
       } = call.request;
 
       const skip = (page - 1) * limit;
 
-      // We consider pending = status PENDING or IN_PROGRESS
+      const statusFilter = String(status || '')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
       const whereInstance = {
         ...(organization_id ? { organizationId: organization_id } : {}),
-        status: { in: ['PENDING', 'IN_PROGRESS'] },
+        status: statusFilter.length ? { in: statusFilter } : { in: ['PENDING', 'IN_PROGRESS'] },
       };
 
       const total = await prisma.approvalInstance.count({ where: whereInstance });
@@ -1190,32 +1207,38 @@ const instanceImpl = {
       const entityEmployeeMap = new Map();
       const entityDataMap = new Map();
 
+      // Batch-load entities by type instead of querying per instance (avoids
+      // N+1 round-trips which made this endpoint take >15s for ~50 instances).
+      const instancesByType = new Map();
       for (const inst of instances) {
-        const entityData = await loadEntityWithIncludes(inst.entityType, inst.entityId);
-        entityDataMap.set(inst.id, entityData);
-
-        if (inst.entityType === 'LEAVE') {
-          const leave = await prisma.leaveRequests.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (leave) entityEmployeeMap.set(inst.id, leave.employeeId);
-        } else if (inst.entityType === 'REGULARISATION') {
-          const reg = await prisma.attendanceRegularisation.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (reg) entityEmployeeMap.set(inst.id, reg.employeeId);
-        } else if (inst.entityType === 'WORKDAY') {
-          const wr = await prisma.workdayRequests.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (wr) entityEmployeeMap.set(inst.id, wr.employeeId);
-        } else if (inst.entityType === 'COMP_OFF') {
-          const co = await prisma.compOffRequest.findFirst({
-            where: { id: inst.entityId },
-          });
-          if (co) entityEmployeeMap.set(inst.id, co.employeeId);
-        }
+        const type = String(inst.entityType || '').toUpperCase();
+        if (!instancesByType.has(type)) instancesByType.set(type, []);
+        instancesByType.get(type).push(inst);
       }
+
+      const loadEntityBatch = async (type, model, include) => {
+        const list = instancesByType.get(type) || [];
+        if (!list.length) return;
+        const ids = list
+          .map((i) => i.entityId)
+          .filter((id) => isObjectId(id));
+        if (!ids.length) return;
+        const rows = await model.findMany({
+          where: { id: { in: [...new Set(ids)] } },
+          ...(include ? { include } : {}),
+        });
+        const byId = new Map(rows.map((r) => [r.id, r]));
+        for (const inst of list) {
+          const row = byId.get(inst.entityId) || null;
+          entityDataMap.set(inst.id, row);
+          if (row?.employeeId) entityEmployeeMap.set(inst.id, row.employeeId);
+        }
+      };
+
+      await loadEntityBatch('LEAVE', prisma.leaveRequests, { leaveType: true });
+      await loadEntityBatch('REGULARISATION', prisma.attendanceRegularisation, { attendance: true });
+      await loadEntityBatch('WORKDAY', prisma.workdayRequests);
+      await loadEntityBatch('COMP_OFF', prisma.compOffRequest);
 
       const employeeIds = Array.from(
         new Set(
@@ -1274,7 +1297,14 @@ const instanceImpl = {
         if (!entityData) continue;
         if (inst.entityType === 'REGULARISATION') {
           const regStatus = String(entityData.status || '').toUpperCase();
-          if (entityData.deletedAt || !['PENDING', 'IN_PROGRESS'].includes(regStatus)) continue;
+          if (entityData.deletedAt) continue;
+          // When caller requests specific statuses (history view), allow matching entity statuses.
+          // Default pending view keeps only pending/in-progress regularisations.
+          if (statusFilter.length) {
+            if (!statusFilter.includes(regStatus)) continue;
+          } else if (!['PENDING', 'IN_PROGRESS'].includes(regStatus)) {
+            continue;
+          }
         }
 
         const logs = logsByInstance.get(inst.id) || [];

@@ -239,7 +239,10 @@ export const penalizationPolicyImpl = {
         include: { weeklyOffPolicy: true }, orderBy: { effectiveFrom: 'desc' }
       });
       const offDays = assignment?.weeklyOffPolicy?.offDays;
-      if (!Array.isArray(offDays)) return false;
+      if (!Array.isArray(offDays)) {
+        const dow = dateObj.getUTCDay();
+        return dow === 0 || dow === 6;
+      }
       const dow = dayOfWeekName(dateObj);
       for (const entry of offDays) {
         const day = String(entry?.day_of_week || entry?.day || '').toUpperCase();
@@ -273,7 +276,12 @@ export const penalizationPolicyImpl = {
         where: { organizationId: organization_id, employeeId: emp.id, deletedAt: null, effectiveFrom: { lte: asOf }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: start } }] },
         orderBy: { effectiveFrom: 'desc' }, include: { policy: true }
       });
-      const policy = assignmentRow?.policy;
+      let policy = assignmentRow?.policy;
+      if (!policy || policy.deletedAt || policy.status !== 'ACTIVE') {
+        policy = await prisma.penalizationPolicies.findFirst({
+          where: { organizationId: organization_id, isDefault: true, deletedAt: null, status: 'ACTIVE' }
+        });
+      }
       if (!policy || policy.deletedAt || policy.status !== 'ACTIVE') { evaluated++; continue; }
       const rules = policy.rules && typeof policy.rules === 'object' ? policy.rules : {};
       const deductionMode = policy.deductionMode || 'LOSS_OF_PAY';
@@ -307,6 +315,7 @@ export const penalizationPolicyImpl = {
               penaltyDays: Number(noAttRule.deductDays) || 1,
               penaltyReason: 'NO_ATTENDANCE',
               penaltyType: deductionMode,
+              deletedAt: null,
             }
           }).catch(() => null);
           if (createdAtt) { attByDate.set(key, createdAtt); created++; penalized++; }
