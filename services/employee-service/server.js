@@ -78,20 +78,9 @@ async function logLogin({ employee, email, phone, status, issue, authenticationT
 }
 
 async function getDepartmentWithChildren(departmentId) {
-    const ids = departmentId.split(',').map(s => s.trim()).filter(Boolean)
-    const allIds = []
-    for (const id of ids) {
-        allIds.push(id)
-        const children = await prisma.organizationDepartments.findMany({
-            where: { parentId: id, deletedAt: null },
-            select: { id: true }
-        })
-        for (const child of children) {
-            const descendants = await getDepartmentWithChildren(child.id)
-            allIds.push(...descendants)
-        }
-    }
-    return [...new Set(allIds)]
+    // Exact match: department filters should not implicitly include sub-departments.
+    // Sub-department selection is coordinated by the frontend filter UI.
+    return [...new Set(departmentId.split(',').map(s => s.trim()).filter(Boolean))]
 }
 
 function mapNumberSeries(series) {

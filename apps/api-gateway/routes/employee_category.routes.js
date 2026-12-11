@@ -8,7 +8,7 @@ export default function registerEmployeeCategoryRoutes(app) {
         name: z.string({ required_error: 'Category name is required' }).min(2, 'Name must have at least 2 characters'),
         description: z.string().optional().nullable(),
         is_active: z.boolean().default(true),
-        employment_type: z.enum(['PROBATION', 'INTERNSHIP', 'TRAINEE', 'CONTRACT', 'PERMANENT']).optional().default('PROBATION'),
+        employment_type: z.string().trim().min(2).max(40).regex(/^[A-Za-z0-9_ ]+$/, 'employment_type can contain letters, numbers, spaces, underscore').optional().default('PROBATION').transform(v => v.replace(/\s+/g,'_').toUpperCase()),
     });
 
     // 🟢 Create Employee Category
@@ -317,6 +317,9 @@ export default function registerEmployeeCategoryRoutes(app) {
                 if (!categoryExists) return c.json({ error: 'Category not found' }, 404);
 
                 // Validate input
+                if (typeof body?.employment_type === 'string') {
+                    body.employment_type = body.employment_type.trim().replace(/\s+/g,'_').toUpperCase()
+                }
                 const parsed = createEmployeeCategorySchema.partial().extend({
                     organization_id: z.string({ required_error: 'Organization ID is required' })
                 }).parse(body);

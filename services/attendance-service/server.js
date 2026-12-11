@@ -457,15 +457,64 @@ async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) 
     }
 
     const hasOpenSession = !!openCheckInTime;
+    // Past-day open sessions must NOT run to "now" (creates 24h+ bogus totals).
+    // Cap at shift end when known; otherwise treat as missing punch (no hours).
+    const attendanceDayKey = localDayKey(attendance.date, businessTz);
+    const todayKey = localDayKey(new Date(), businessTz);
+    const isPastAttendanceDay = !!attendanceDayKey && !!todayKey && attendanceDayKey < todayKey;
+    let missingPunchOut = false;
     if (firstRealPunchAt) {
-      const grossEnd = hasOpenSession ? new Date() : (checkOut ? new Date(checkOut) : lastRealPunchAt || new Date());
-      grossMinutes = Math.max(0, (grossEnd - firstRealPunchAt) / 60000);
+      let grossEnd;
       if (hasOpenSession) {
-        effectiveMinutes += Math.max(0, (Date.now() - openCheckInTime.getTime()) / 60000);
+        if (isPastAttendanceDay) {
+          // try shift end cap
+          let cap = null;
+          if (shift && shift.endTime) {
+            const endStr = String(shift.endTime);
+            const hm = endStr.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+            if (hm) {
+              const base = new Date(attendance.date);
+              // build end in business tz by using UTC components of stored day then set time; fallback to local
+              cap = new Date(base);
+              cap.setUTCHours(Number(hm[1]), Number(hm[2]), Number(hm[3] || 0), 0, 0);
+              // if end <= start assume overnight
+              const startMin = shiftMinutesOfDay(shift.startTime);
+              const endMin = shiftMinutesOfDay(shift.endTime);
+              if (startMin !== null && endMin !== null && endMin <= startMin) cap = new Date(cap.getTime() + 24 * 60 * 60000);
+            } else {
+              const t = new Date(endStr); if (!isNaN(t.getTime())) cap = t;
+            }
+          }
+          if (cap && !isNaN(cap.getTime()) && cap > firstRealPunchAt) {
+            grossEnd = cap;
+            effectiveMinutes += Math.max(0, (grossEnd - openCheckInTime) / 60000);
+          } else {
+            // no safe cap -> missing punch; do not fabricate hours
+            grossEnd = null;
+            missingPunchOut = true;
+          }
+        } else {
+          grossEnd = new Date();
+          effectiveMinutes += Math.max(0, (Date.now() - openCheckInTime.getTime()) / 60000);
+        }
+      } else {
+        grossEnd = (checkOut ? new Date(checkOut) : lastRealPunchAt || new Date());
+      }
+      if (grossEnd) {
+        grossMinutes = Math.max(0, (grossEnd - firstRealPunchAt) / 60000);
+      } else {
+        grossMinutes = 0;
+        // keep effectiveMinutes as 0 when missing punch-out on past day
+        if (missingPunchOut) effectiveMinutes = 0;
       }
     } else if (checkIn) {
-      const endMs = checkOut ? new Date(checkOut).getTime() : Date.now();
-      grossMinutes = Math.max(0, (endMs - new Date(checkIn).getTime()) / 60000);
+      if (checkOut) {
+        grossMinutes = Math.max(0, (new Date(checkOut).getTime() - new Date(checkIn).getTime()) / 60000);
+      } else if (isPastAttendanceDay) {
+        grossMinutes = 0; missingPunchOut = true;
+      } else {
+        grossMinutes = Math.max(0, (Date.now() - new Date(checkIn).getTime()) / 60000);
+      }
     }
 
     // Gross must always cover effective (breaks are inside gross span).
@@ -487,11 +536,14 @@ async function computeAttendanceStatus({ attendance, shift, weeklyOffDay, tz }) 
     // =====================================================================
     let lateMinutes = 0;
 
-    if (shift && checkIn) {
+    // Use first real punch (from logs) for arrival; record.checkIn can point to
+    // a later session after multiple check-ins and would overstate lateness.
+    const arrivalTime = firstRealPunchAt || checkIn;
+    if (shift && arrivalTime) {
       const shiftType = String(shift.shiftType || "FIXED").toUpperCase();
       const shiftStartMin = shiftMinutesOfDay(shift.startTime);
       if (shiftType === "FIXED" && shiftStartMin !== null) {
-        const diff = zonedMinutesOfDay(checkIn, businessTz) - shiftStartMin;
+        const diff = zonedMinutesOfDay(arrivalTime, businessTz) - shiftStartMin;
         if (diff > 0) {
           lateMinutes = diff; // raw metric, recorded independently
         }
@@ -636,6 +688,9 @@ function formatDate(date) {
 =========================== */
 
 function mapAttendanceToProto(att) {
+  const gross = Number(att.grossHours ?? 0) || 0;
+  const effective = Number(att.effectiveHours ?? 0) || 0;
+  const breakMinutes = att.breakMinutes ?? Math.max(0, Math.round((gross - effective) * 60));
   return {
     id: att.id,
     organization_id: att.organizationId,
@@ -643,8 +698,9 @@ function mapAttendanceToProto(att) {
     date: att.date ? formatDate(att.date) : "",
     check_in: att.checkIn ? formatDateTime(att.checkIn) : "",
     check_out: att.checkOut ? formatDateTime(att.checkOut) : "",
-    gross_hours: att.grossHours ?? 0,
-    effective_hours: att.effectiveHours ?? 0,
+    gross_hours: gross,
+    effective_hours: effective,
+    break_minutes: breakMinutes,
     late_arrival_minutes: att.lateArrivalMinutes ?? 0,
     status: att.status ?? "PENDING",
     mode: att.mode ?? "OFFICE",
@@ -1653,9 +1709,30 @@ const impl = {
         }
       }
 
+      // Recompute status/metrics per record (same as ListAttendance) so admin
+      // and employee views use consistent values.
+      const tzCache = new Map();
+      const recomputed = [];
+      for (const rec of records) {
+        try {
+          let tz = tzCache.get(rec.employeeId);
+          if (!tz) {
+            tz = rec.employee ? await resolveAttendanceTimezone(rec.employee) : HOST_TZ;
+            tzCache.set(rec.employeeId, tz);
+          }
+          const d = new Date(rec.date);
+          const shift = await getShiftForDate(rec.employeeId, rec.organizationId, d);
+          const weeklyOffDay = await getWeeklyOffForDate(prisma, rec.employeeId, d);
+          const computed = await computeAttendanceStatus({ attendance: rec, shift, weeklyOffDay, tz });
+          recomputed.push(computed ? { ...rec, ...computed } : rec);
+        } catch {
+          recomputed.push(rec);
+        }
+      }
+
       // Group by day
       const dayMap = {};
-      for (const rec of records) {
+      for (const rec of recomputed) {
         const day = localDayKey(rec.date);
         if (!dayMap[day]) dayMap[day] = [];
 
@@ -1666,6 +1743,10 @@ const impl = {
           mapped.regularisation_id = reg.id;
           mapped.regularisation_type = reg.type;
         }
+        // expose break minutes (derived) for UI consistency
+        const gross = Number(rec.grossHours || 0);
+        const effective = Number(rec.effectiveHours || 0);
+        mapped.break_minutes = Math.max(0, Math.round((gross - effective) * 60));
         dayMap[day].push(mapped);
       }
 

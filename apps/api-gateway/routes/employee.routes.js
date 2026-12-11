@@ -121,7 +121,15 @@ export default function registerEmployeeRoutes(app) {
         gender: z.enum(['MALE', 'FEMALE', 'OTHER', 'UNKNOWN']).optional().nullable(),
         dateOfBirth: z.string().refine(v => v === '' || !isNaN(Date.parse(v)), {
             message: 'dateOfBirth must be a valid ISO date',
-        }).optional().nullable(),
+        }).refine(v => {
+            if (!v) return true;
+            const d = new Date(v); if (isNaN(d.getTime())) return false;
+            const t = new Date();
+            let age = t.getFullYear() - d.getFullYear();
+            const m = t.getMonth() - d.getMonth();
+            if (m < 0 || (m === 0 && t.getDate() < d.getDate())) age--;
+            return age >= 18;
+        }, { message: 'Employee must be at least 18 years old' }).optional().nullable(),
         joiningDate: z.string().refine(v => v === '' || !isNaN(Date.parse(v)), {
             message: 'joiningDate must be a valid ISO date',
         }).optional().nullable(),
